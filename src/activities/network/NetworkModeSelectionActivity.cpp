@@ -1,126 +1,90 @@
 #include "NetworkModeSelectionActivity.h"
 
 #include <GfxRenderer.h>
+#include <I18n.h>
 
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
-#include "fontIds.h"
+#include "OpdsServerStore.h"
+#include "components/UiAppHelpers.h"
+
+namespace fui = freeink::ui;
 
 namespace {
-constexpr int MENU_ITEM_COUNT = 3;
-constexpr int LINE_HEIGHT = 30;
-constexpr int CONTENT_START_Y = 60;
+struct ModeRow {
+  NetworkMode mode;
+  StrId label;
+  StrId desc;
+  UIIcon icon;
+};
 
-const char* MENU_ITEMS[MENU_ITEM_COUNT] = {"Join a Network", "Connect to Calibre", "Create Hotspot"};
+constexpr ModeRow MODE_ROWS[] = {
+    {NetworkMode::JOIN_NETWORK, StrId::STR_JOIN_NETWORK, StrId::STR_JOIN_DESC, UIIcon::Wifi},
+    {NetworkMode::CONNECT_CALIBRE, StrId::STR_CALIBRE_WIRELESS, StrId::STR_CALIBRE_DESC, UIIcon::Library},
+    {NetworkMode::CREATE_HOTSPOT, StrId::STR_CREATE_HOTSPOT, StrId::STR_HOTSPOT_DESC, UIIcon::Hotspot},
+    {NetworkMode::OPDS_BROWSER, StrId::STR_OPDS_BROWSER, StrId::STR_OPDS_DESC, UIIcon::Book},
+#if FREEINK_CAP_USB_MSC
+    {NetworkMode::USB_DRIVE, StrId::STR_USB_DRIVE, StrId::STR_USB_DRIVE_DESC, UIIcon::Usb},
+#endif
+};
+static_assert(sizeof(MODE_ROWS) / sizeof(MODE_ROWS[0]) == NetworkModeSelectionActivity::MAX_ITEM_COUNT);
 }  // namespace
 
-void NetworkModeSelectionActivity::taskTrampoline(void* param) {
-  auto* self = static_cast<NetworkModeSelectionActivity*>(param);
-  self->displayTaskLoop();
-}
-
-void NetworkModeSelectionActivity::onEnter() {
-  Activity::onEnter();
-
-  renderingMutex = xSemaphoreCreateMutex();
-
-  // Reset selection
-  selectedIndex = 0;
-
-  // Trigger first update
-  updateRequired = true;
-
-  xTaskCreate(&NetworkModeSelectionActivity::taskTrampoline, "NetworkModeTask",
-              2048,               // Stack size
-              this,               // Parameters
-              1,                  // Priority
-              &displayTaskHandle  // Task handle
-  );
-}
-
-void NetworkModeSelectionActivity::onExit() {
-  Activity::onExit();
-
-  // Wait until not rendering to delete task
-  xSemaphoreTake(renderingMutex, portMAX_DELAY);
-  if (displayTaskHandle) {
-    vTaskDelete(displayTaskHandle);
-    displayTaskHandle = nullptr;
-  }
-  vSemaphoreDelete(renderingMutex);
-  renderingMutex = nullptr;
-}
-
-void NetworkModeSelectionActivity::loop() {
-  // Handle back button - cancel
-  if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
-    onCancel();
-    return;
-  }
-
-  // Handle confirm button - select current option
-  if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
-    NetworkMode mode = NetworkMode::JOIN_NETWORK;
-    if (selectedIndex == 1) {
-      mode = NetworkMode::CONNECT_CALIBRE;
-    } else if (selectedIndex == 2) {
-      mode = NetworkMode::CREATE_HOTSPOT;
-    }
-    onModeSelected(mode);
-    return;
-  }
-
-  // Handle navigation
-  const bool prevPressed = mappedInput.wasPressed(MappedInputManager::Button::Up) ||
-                           mappedInput.wasPressed(MappedInputManager::Button::Left);
-  const bool nextPressed = mappedInput.wasPressed(MappedInputManager::Button::Down) ||
-                           mappedInput.wasPressed(MappedInputManager::Button::Right);
-
-  if (prevPressed) {
-    selectedIndex = (selectedIndex + MENU_ITEM_COUNT - 1) % MENU_ITEM_COUNT;
-    updateRequired = true;
-  } else if (nextPressed) {
-    selectedIndex = (selectedIndex + 1) % MENU_ITEM_COUNT;
-    updateRequired = true;
+NetworkModeSelectionActivity::NetworkModeSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
+    : UiListActivity("NetworkModeSelection", renderer, mappedInput) {
+  // Home shows OPDS in its Plugins slot while plugins are off and a server
+  // exists, so the row is listed here only in the other cases.
+  const bool opdsOnHome = !SETTINGS.pluginsEnabled && OPDS_STORE.hasServers();
+  // Static for the screen's lifetime, so built once here rather than every
+  // buildScreen() call.
+  for (const ModeRow& row : MODE_ROWS) {
+    if (row.mode == NetworkMode::OPDS_BROWSER && opdsOnHome) continue;
+    fui::ListItem item;
+    item.label = I18N.get(row.label);
+    item.subtitle = I18N.get(row.desc);
+    item.icon = listIconFor(row.icon, 32);  // subtitle rows carry the larger icon
+    item.actionValue = static_cast<int16_t>(rowCount_);
+    rowModes_[rowCount_] = row.mode;
+    rowItems_[rowCount_++] = item;
   }
 }
 
-void NetworkModeSelectionActivity::displayTaskLoop() {
-  while (true) {
-    if (updateRequired) {
-      updateRequired = false;
-      xSemaphoreTake(renderingMutex, portMAX_DELAY);
-      render();
-      xSemaphoreGive(renderingMutex);
-    }
-    vTaskDelay(10 / portTICK_PERIOD_MS);
-  }
+int NetworkModeSelectionActivity::listCount() const { return rowCount_; }
+
+const char* NetworkModeSelectionActivity::headerTitle() const { return tr(STR_FILE_TRANSFER); }
+
+void NetworkModeSelectionActivity::activateIndex(const int index) {
+  // Selection leaves this screen; a lingering flash would gray an unrelated
+  // element on the next render.
+  app.clearTapFlash();
+  nav.selected = index;
+
+  onModeSelected(rowModes_[index]);
 }
 
-void NetworkModeSelectionActivity::render() const {
-  const bool darkMode = SETTINGS.readerDarkMode;
-  renderer.clearScreen(darkMode ? 0x00 : 0xFF);
+void NetworkModeSelectionActivity::buildScreen(UiScreen& screen) {
+  screen.setContentMarginFromScreen(fullWidthContentMargin());
 
-  const auto pageWidth = renderer.getScreenWidth();
+  // rowItems_ was built once in the constructor and is reused here on every
+  // repaint.
+  fui::ListProps props = makeListProps();
+  props.items = rowItems_;
+  props.count = static_cast<uint16_t>(rowCount_);
+  props.action = ACTION_ROW;
+  props.subtitleText = screen.theme().smallText;
+  props.subtitleText.maxLines = 2;
+  syncListViewport(screen, props);
+  screen.list(props);
+}
 
-  // Draw header
-  renderer.drawCenteredText(UI_12_FONT_ID, 15, "File Transfer", !darkMode, EpdFontFamily::BOLD);
+void NetworkModeSelectionActivity::onModeSelected(NetworkMode mode) {
+  setResult(NetworkModeResult{mode});
+  finish();
+}
 
-  // Draw selection highlight
-  renderer.fillRect(0, CONTENT_START_Y + selectedIndex * LINE_HEIGHT - 2, pageWidth - 1, LINE_HEIGHT, !darkMode);
-
-  // Draw menu items as list
-  for (int i = 0; i < MENU_ITEM_COUNT; i++) {
-    const int itemY = CONTENT_START_Y + i * LINE_HEIGHT;
-    const bool isSelected = (i == selectedIndex);
-    const bool textColor = darkMode ? isSelected : !isSelected;
-
-    renderer.drawText(UI_10_FONT_ID, 20, itemY, MENU_ITEMS[i], textColor);
-  }
-
-  // Draw help text at bottom
-  const auto labels = mappedInput.mapLabels("\u00ab Back", "Select", "Up", "Down");
-  renderer.drawButtonHints(UI_10_FONT_ID, labels.btn1, labels.btn2, labels.btn3, labels.btn4, !darkMode);
-
-  renderer.displayBuffer();
+void NetworkModeSelectionActivity::onCancel() {
+  ActivityResult result;
+  result.isCancelled = true;
+  setResult(std::move(result));
+  finish();
 }

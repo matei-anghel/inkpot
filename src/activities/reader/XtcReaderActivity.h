@@ -1,45 +1,49 @@
-/**
- * XtcReaderActivity.h
- *
- * XTC ebook reader activity for CrossPoint Reader
- * Displays pre-rendered XTC pages on e-ink display
- */
-
 #pragma once
 
 #include <Xtc.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
-#include <freertos/task.h>
 
-#include "activities/ActivityWithSubactivity.h"
+#include <memory>
+#include <string>
 
-class XtcReaderActivity final : public ActivityWithSubactivity {
+#include "ReaderActivity.h"
+
+class XtcReaderActivity final : public ReaderActivity {
   std::shared_ptr<Xtc> xtc;
-  TaskHandle_t displayTaskHandle = nullptr;
-  SemaphoreHandle_t renderingMutex = nullptr;
   uint32_t currentPage = 0;
-  int pagesUntilFullRefresh = 0;
-  bool updateRequired = false;
-  const std::function<void()> onGoBack;
-  const std::function<void()> onGoHome;
+  bool progressKnown = false;  // the saved page was read, or this reader has saved one
 
-  static void taskTrampoline(void* param);
-  [[noreturn]] void displayTaskLoop();
-  void renderScreen();
+  enum class StatusBarOverlayPosition { Bottom, Top };
+  struct StatusBarInfo {
+    int currentPage;
+    int pageCount;
+    std::string title;
+  };
+
   void renderPage();
-  void saveProgress() const;
+  void openChapterSelection();
+  void renderStatusBarOverlay(GfxRenderer& renderer, StatusBarOverlayPosition position) const;
+  StatusBarInfo getStatusBarInfo() const;
+  void saveProgress();
   void loadProgress();
 
+  bool loadBook() override;
+  std::string getBookTitle() const override { return xtc ? xtc->getTitle() : ""; }
+  std::string getBookAuthor() const override { return xtc ? xtc->getAuthor() : ""; }
+  std::string getBookThumbBmpPath() const override { return xtc ? xtc->getThumbBmpPath() : ""; }
+  bool handleFormatInput() override;
+  void renderBook() override;
+  void applyInitialOrientation() override;
+
  public:
-  explicit XtcReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::unique_ptr<Xtc> xtc,
-                             const std::function<void()>& onGoBack, const std::function<void()>& onGoHome)
-      : ActivityWithSubactivity("XtcReader", renderer, mappedInput),
-        xtc(std::move(xtc)),
-        onGoBack(onGoBack),
-        onGoHome(onGoHome) {}
-  void onEnter() override;
-  void onExit() override;
-  void loop() override;
-  void requestScreenRefresh() override { updateRequired = true; }
+  explicit XtcReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string bookPath,
+                             bool allowFastInitialRefresh)
+      : ReaderActivity("XtcReader", renderer, mappedInput, std::move(bookPath), allowFastInitialRefresh) {}
+  ~XtcReaderActivity() override = default;
+
+  bool pageTurn(bool isForward) override;
+  bool skipPages(int amount) override;
+  bool isAtEndOfBook() const override;
+  void onReturnFromEndOfBook() override;
+
+  ScreenshotInfo getScreenshotInfo() const override;
 };

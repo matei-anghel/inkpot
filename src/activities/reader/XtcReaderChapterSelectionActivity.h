@@ -1,41 +1,32 @@
 #pragma once
 #include <Xtc.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
-#include <freertos/task.h>
 
 #include <memory>
+#include <vector>
 
-#include "../Activity.h"
+#include "activities/UiListActivity.h"
 
-class XtcReaderChapterSelectionActivity final : public Activity {
+class XtcReaderChapterSelectionActivity final : public UiListActivity {
   std::shared_ptr<Xtc> xtc;
-  TaskHandle_t displayTaskHandle = nullptr;
-  SemaphoreHandle_t renderingMutex = nullptr;
   uint32_t currentPage = 0;
-  int selectorIndex = 0;
-  bool updateRequired = false;
-  const std::function<void()> onGoBack;
-  const std::function<void(uint32_t newPage)> onSelectPage;
 
-  int getPageItems() const;
+  // Row buffer, built once in onEnter() (chapters never change for the
+  // lifetime of this screen) and reused by buildScreen() on every repaint
+  // instead of rebuilding a ListItem vector per render.
+  std::vector<freeink::ui::ListItem> rowItems;
+  void buildRowItems();
+
+  int listCount() const override { return xtc ? static_cast<int>(xtc->getChapters().size()) : 0; }
+  void buildScreen(UiScreen& screen) override;
+  void activateIndex(int index) override;
+  // Back cancels with a result and Confirm activates on RELEASE here; a `!xtc`
+  // guard consumes the pass after Back so nothing else runs without a book.
+  bool handleButtons() override;
+  void drawChrome() override;
   int findChapterIndexForPage(uint32_t page) const;
-
-  static void taskTrampoline(void* param);
-  [[noreturn]] void displayTaskLoop();
-  void renderScreen();
 
  public:
   explicit XtcReaderChapterSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                                             const std::shared_ptr<Xtc>& xtc, uint32_t currentPage,
-                                             const std::function<void()>& onGoBack,
-                                             const std::function<void(uint32_t newPage)>& onSelectPage)
-      : Activity("XtcReaderChapterSelection", renderer, mappedInput),
-        xtc(xtc),
-        currentPage(currentPage),
-        onGoBack(onGoBack),
-        onSelectPage(onSelectPage) {}
+                                             const std::shared_ptr<Xtc>& xtc, uint32_t currentPage);
   void onEnter() override;
-  void onExit() override;
-  void loop() override;
 };

@@ -1,65 +1,42 @@
 #pragma once
 #include <Epub.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
-#include <freertos/task.h>
 
 #include <memory>
+#include <string>
 
-#include "../ActivityWithSubactivity.h"
+#include "activities/UiListActivity.h"
 
-class EpubReaderChapterSelectionActivity final : public ActivityWithSubactivity {
+class EpubReaderChapterSelectionActivity final : public UiListActivity {
   std::shared_ptr<Epub> epub;
-  std::string epubPath;
-  TaskHandle_t displayTaskHandle = nullptr;
-  SemaphoreHandle_t renderingMutex = nullptr;
-  int currentSpineIndex = 0;
-  int currentPage = 0;
-  int totalPagesInSpine = 0;
-  int selectorIndex = 0;
-  bool updateRequired = false;
-  const std::function<void()> onGoBack;
-  const std::function<void(int newSpineIndex)> onSelectSpineIndex;
-  const std::function<void(int newSpineIndex, int newPage)> onSyncPosition;
+  int currentTocIndex = 0;
 
-  // Number of items that fit on a page, derived from logical screen height.
-  // This adapts automatically when switching between portrait and landscape.
-  int getPageItems() const;
+  // Windowed row buffers: TOC entries are SD-backed (BookMetadataCache LUT
+  // reads), so only the rows around the viewport are materialized. A
+  // several-hundred-entry TOC (547 in a large collection) built up front cost
+  // ~60KB of labels + ListItems — starving the CJK glyph arena into
+  // SD-per-repaint — for rows that were never drawn. The window follows
+  // nav.top via itemsWindowFirst (see fui::ListProps); refreshing it also
+  // batch-prewarms the window's fallback glyphs, so each page of the list
+  // pays one bounded SD pass and repaints stay RAM-only.
+  static constexpr int TOC_WINDOW = 24;
+  std::string windowLabels[TOC_WINDOW];
+  freeink::ui::ListItem windowItems[TOC_WINDOW];
+  int windowStart = -1;
+  int windowCount = 0;
+  void refreshTocWindow(int start);
 
-  // Total items including sync options (top and bottom)
-  int getTotalItems() const;
-
-  // Check if sync option is available (credentials configured)
-  bool hasSyncOption() const;
-
-  // Check if given item index is a sync option (first or last)
-  bool isSyncItem(int index) const;
-
-  // Convert item index to TOC index (accounting for top sync option offset)
-  int tocIndexFromItemIndex(int itemIndex) const;
-
-  static void taskTrampoline(void* param);
-  [[noreturn]] void displayTaskLoop();
-  void renderScreen();
-  void launchSyncActivity();
+  // Total TOC items count
+  int listCount() const override { return epub ? epub->getTocItemsCount() : 0; }
+  void buildScreen(UiScreen& screen) override;
+  void activateIndex(int index) override;
+  // Back cancels with a result and Confirm activates on RELEASE here, and a
+  // missing epub swallows everything past Back.
+  bool handleButtons() override;
+  // Header is drawn inside the safe area (not full-width like the base).
+  void drawChrome() override;
 
  public:
   explicit EpubReaderChapterSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                                              const std::shared_ptr<Epub>& epub, const std::string& epubPath,
-                                              const int currentSpineIndex, const int currentPage,
-                                              const int totalPagesInSpine, const std::function<void()>& onGoBack,
-                                              const std::function<void(int newSpineIndex)>& onSelectSpineIndex,
-                                              const std::function<void(int newSpineIndex, int newPage)>& onSyncPosition)
-      : ActivityWithSubactivity("EpubReaderChapterSelection", renderer, mappedInput),
-        epub(epub),
-        epubPath(epubPath),
-        currentSpineIndex(currentSpineIndex),
-        currentPage(currentPage),
-        totalPagesInSpine(totalPagesInSpine),
-        onGoBack(onGoBack),
-        onSelectSpineIndex(onSelectSpineIndex),
-        onSyncPosition(onSyncPosition) {}
+                                              const std::shared_ptr<Epub>& epub, int currentTocIndex);
   void onEnter() override;
-  void onExit() override;
-  void loop() override;
 };

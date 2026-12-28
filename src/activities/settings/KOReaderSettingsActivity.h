@@ -1,37 +1,35 @@
 #pragma once
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
-#include <freertos/task.h>
 
-#include <functional>
+#include <string>
 
-#include "activities/ActivityWithSubactivity.h"
-#include "CrossPointSettings.h"
+#include "activities/UiListActivity.h"
+#include "components/OptionPopup.h"
 
 /**
  * Submenu for KOReader Sync settings.
  * Shows username, password, and authenticate options.
  */
-class KOReaderSettingsActivity final : public ActivityWithSubactivity {
+class KOReaderSettingsActivity final : public UiListActivity {
  public:
-  explicit KOReaderSettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                                    const std::function<void()>& onBack)
-      : ActivityWithSubactivity("KOReaderSettings", renderer, mappedInput), onBack(onBack) {}
+  explicit KOReaderSettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput);
 
-  void onEnter() override;
-  void onExit() override;
-  void loop() override;
+  static constexpr int MENU_ITEMS = 13;
+
+  void render(RenderLock&&) override;
 
  private:
-  TaskHandle_t displayTaskHandle = nullptr;
-  SemaphoreHandle_t renderingMutex = nullptr;
-  bool updateRequired = false;
+  OptionPopup optionPopup;
 
-  int selectedIndex = 0;
-  const std::function<void()> onBack;
+  int listCount() const override;
+  void buildScreen(UiScreen& screen) override;
+  void activateIndex(int index) override;
+  bool handleCustomInput() override;
+  const char* headerTitle() const override;
 
-  static void taskTrampoline(void* param);
-  [[noreturn]] void displayTaskLoop();
-  void render();
-  void handleSelection();
+  // Row storage: MENU_ITEMS is a compile-time constant, so fixed-capacity
+  // storage avoids any heap allocation for the row list. Labels are set once
+  // in the constructor; buildScreen() only refreshes the live value text
+  // (rowValues_) by assigning into the existing strings (no array growth).
+  std::string rowValues_[MENU_ITEMS];
+  freeink::ui::ListItem rowItems_[MENU_ITEMS]{};
 };

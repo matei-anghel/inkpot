@@ -1,6 +1,9 @@
 #include "BitmapHelpers.h"
 
+#include <Print.h>
+
 #include <cstdint>
+#include <cstring>  // Added for memset
 
 // Brightness/Contrast adjustments:
 constexpr bool USE_BRIGHTNESS = false;       // true: apply brightness/gamma adjustments
@@ -103,4 +106,34 @@ uint8_t quantize1bit(int gray, int x, int y) {
   // The noise adds variation around the 128 midpoint
   const int adjustedThreshold = 128 + ((threshold - 128) / 2);  // Range: 64-192
   return (gray >= adjustedThreshold) ? 1 : 0;
+}
+
+bool writeBmpHeader(Print& out, const int width, const int height, const int bitsPerPixel, const BmpRowOrder rowOrder) {
+  if (bitsPerPixel != 1 && bitsPerPixel != 2 && bitsPerPixel != 8) return false;
+  const uint32_t colors = 1u << bitsPerPixel;
+  const uint32_t headerSize = 54 + colors * 4;
+  const uint32_t imageSize = (static_cast<uint32_t>(width) * bitsPerPixel + 31) / 32 * 4 * height;
+
+  uint8_t header[54] = {'B', 'M'};
+  const auto put32 = [&header](const size_t offset, const uint32_t value) { memcpy(header + offset, &value, 4); };
+  put32(2, headerSize + imageSize);
+  put32(10, headerSize);
+  put32(14, 40);  // info header size
+  put32(18, width);
+  put32(22, rowOrder == BmpRowOrder::TopDown ? -height : height);
+  header[26] = 1;  // planes
+  header[28] = bitsPerPixel;
+  put32(34, imageSize);
+  put32(38, 2835);  // 72 DPI
+  put32(42, 2835);
+  put32(46, colors);
+  put32(50, colors);
+  if (out.write(header, sizeof(header)) != sizeof(header)) return false;
+
+  for (uint32_t i = 0; i < colors; ++i) {
+    const auto gray = static_cast<uint8_t>(i * 255 / (colors - 1));
+    const uint8_t entry[4] = {gray, gray, gray, 0};
+    if (out.write(entry, sizeof(entry)) != sizeof(entry)) return false;
+  }
+  return true;
 }

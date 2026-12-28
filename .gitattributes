@@ -1,0 +1,4 @@
+# Preserve the original whitespace in copied license texts.
+licenses/*.txt -whitespace
+# Patches are applied byte for byte; CRLF checkouts on Windows break them.
+*.patch text eol=lf

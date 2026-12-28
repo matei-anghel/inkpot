@@ -1,164 +1,481 @@
 #include "SettingsActivity.h"
 
+#include <BlePageTurner.h>
+#include <BoardConfig.h>
 #include <GfxRenderer.h>
-#include <HardwareSerial.h>
+#include <HalClock.h>
+#include <HalDisplay.h>
+#include <LibraryBuilder.h>
+#include <Logging.h>
+#include <Memory.h>
+#include <WiFi.h>
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
-#include <string>
-#include <vector>
 
-#include "CategorySettingsActivity.h"
-#include "CrossPointSettings.h"
-#include "CrossPointState.h"
-#include "KOReaderSettingsActivity.h"
-#include "MappedInputManager.h"
-#include "OtaUpdateActivity.h"
-#include "CalibreSettingsActivity.h"
+#include "AboutActivity.h"
+#include "BleSettingsActivity.h"
+#include "ButtonRemapActivity.h"
 #include "ClearCacheActivity.h"
+#include "ClockSettingsActivity.h"
+#include "CrossPointSettings.h"
+#include "FontDownloadActivity.h"
+#include "HomeButtonSettingsActivity.h"
+#include "KOReaderSettingsActivity.h"
+#include "KeyboardLayoutsActivity.h"
+#include "LanguageSelectActivity.h"
+#if CROSSPOINT_DESSEN_APPS
+#include "util/HomeApps.h"
+#endif
+#include "MappedInputManager.h"
+#include "OpdsServerListActivity.h"
+#include "OtaUpdateActivity.h"
+#include "SdCardFontSystem.h"
+#include "SdFirmwareUpdateActivity.h"
+#include "SettingsList.h"
+#include "SettingsListActivity.h"
+#include "SilentRestart.h"
+#include "StatusBarSettingsActivity.h"
+#include "TapZonesSettingsActivity.h"
+#include "TextSettingsActivity.h"
+#include "activities/network/WifiSelectionActivity.h"
+#include "activities/util/IntervalSelectionActivity.h"
+#include "components/UITheme.h"
+#include "components/UIThemeTokens.h"
+#include "components/UiAppHelpers.h"
 #include "fontIds.h"
-#include "util/WallpaperUtils.h"
+#include "util/PluginEvents.h"
+#include "util/Wallpapers.h"
+
+namespace fui = freeink::ui;
 
 namespace {
-constexpr int SETTINGS_TOP_Y = 60;
-constexpr int LINE_HEIGHT = 30;
+// Shared-list filtering for this board; false drops the row from the device UI
+// (it stays in the shared list for the web settings API).
+SettingsSection sectionFor(const SettingInfo& setting);
 
-constexpr int displaySettingsCount = 8;
-const SettingInfo displaySettings[displaySettingsCount] = {
-  SettingInfo::Toggle("Dark Mode", &CrossPointSettings::readerDarkMode),
-    // Should match with SLEEP_SCREEN_MODE
-    SettingInfo::Enum("Sleep Screen", &CrossPointSettings::sleepScreen, {"Dark", "Light", "Custom", "Cover", "None"}),
-    SettingInfo::Enum("Sleep Screen Cover Mode", &CrossPointSettings::sleepScreenCoverMode, {"Fit", "Crop"}),
-    SettingInfo::Enum("Sleep Screen Cover Filter", &CrossPointSettings::sleepScreenCoverFilter,
-                      {"None", "Contrast", "Inverted"}),
-    SettingInfo::Action("Next Wallpaper"),
-    SettingInfo::Enum("Status Bar", &CrossPointSettings::statusBar,
-                      {"None", "No Progress", "Full w/ Percentage", "Full w/ Progress Bar", "Progress Bar"}),
-    SettingInfo::Enum("Hide Battery %", &CrossPointSettings::hideBatteryPercentage, {"Never", "In Reader", "Always"}),
-    SettingInfo::Enum("Refresh Frequency", &CrossPointSettings::refreshFrequency,
-                      {"1 page", "5 pages", "10 pages", "15 pages", "30 pages"})};
-
-constexpr int readerSettingsCount = 9;
-const SettingInfo readerSettings[readerSettingsCount] = {
-    SettingInfo::Enum("Font Family", &CrossPointSettings::fontFamily, {"Bookerly", "Noto Sans", "Open Dyslexic"}),
-    SettingInfo::Enum("Font Size", &CrossPointSettings::fontSize, {"Small", "Medium", "Large", "X Large"}),
-    SettingInfo::Enum("Line Spacing", &CrossPointSettings::lineSpacing, {"Tight", "Normal", "Wide"}),
-    SettingInfo::Value("Screen Margin", &CrossPointSettings::screenMargin, {5, 40, 5}),
-    SettingInfo::Enum("Paragraph Alignment", &CrossPointSettings::paragraphAlignment,
-                      {"Justify", "Left", "Center", "Right"}),
-    SettingInfo::Toggle("Hyphenation", &CrossPointSettings::hyphenationEnabled),
-    SettingInfo::Enum("Reading Orientation", &CrossPointSettings::orientation,
-                      {"Portrait", "Landscape CW", "Inverted", "Landscape CCW"}),
-    SettingInfo::Toggle("Extra Paragraph Spacing", &CrossPointSettings::extraParagraphSpacing),
-    SettingInfo::Toggle("Text Anti-Aliasing", &CrossPointSettings::textAntiAliasing)};
-
-constexpr int controlsSettingsCount = 5;
-const SettingInfo controlsSettings[controlsSettingsCount] = {
-    SettingInfo::Enum(
-        "Front Button Layout", &CrossPointSettings::frontButtonLayout,
-        {"Bck, Cnfrm, Lft, Rght", "Lft, Rght, Bck, Cnfrm", "Lft, Bck, Cnfrm, Rght", "Bck, Cnfrm, Rght, Lft"}),
-    SettingInfo::Enum("Side Button Layout (reader)", &CrossPointSettings::sideButtonLayout,
-                      {"Prev, Next", "Next, Prev"}),
-    SettingInfo::Toggle("Long-press Chapter Skip", &CrossPointSettings::longPressChapterSkip),
-  SettingInfo::Enum("Short Power Button Click", &CrossPointSettings::shortPwrBtn,
-            {"Ignore", "Sleep", "Page Turn", "Orientation Cycle"}),
-    SettingInfo::Enum("Double-Tap Power Button", &CrossPointSettings::doubleTapPwrBtn,
-                      {"Ignore", "Toggle Dark Mode"})};
-
-constexpr int systemSettingsCount = 5;
-const SettingInfo systemSettings[systemSettingsCount] = {
-    SettingInfo::Enum("Time to Sleep", &CrossPointSettings::sleepTimeout,
-                      {"1 min", "5 min", "10 min", "15 min", "30 min"}),
-    SettingInfo::Action("KOReader Sync"), SettingInfo::Action("OPDS Browser"), SettingInfo::Action("Clear Cache"),
-    SettingInfo::Action("Check for updates")};
-}  // namespace
-
-void SettingsActivity::taskTrampoline(void* param) {
-  auto* self = static_cast<SettingsActivity*>(param);
-  self->displayTaskLoop();
+bool showOnDevice(const SettingInfo& setting) {
+  // Gesture actions live on their own sub-screens (HomeButtonSettingsActivity).
+  if (sectionFor(setting) == SettingsSection::End || home_button::isSetting(setting.valuePtr)) return false;
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  if (shortcut_button::isSetting(setting.valuePtr)) return false;
+#endif
+  if (setting.valuePtr == &CrossPointSettings::hapticIntensity &&
+      SETTINGS.vibration == CrossPointSettings::VIBRATION_OFF) {
+    return false;
+  }
+  // Merged into the Text Settings screen.
+  if (setting.category == StrId::STR_CAT_READER && setting.inTextSettings) return false;
+  return true;
+}
+// End = not a row here: other categories (KOReader Sync, Status Bar, ...)
+// only group the web UI; their rows live on their own sub-screens.
+SettingsSection sectionFor(const SettingInfo& setting) {
+  if (setting.valuePtr == &CrossPointSettings::libraryUseMetadata ||
+      setting.valuePtr == &CrossPointSettings::libraryRecentOpenedOnly ||
+      setting.valuePtr == &CrossPointSettings::removeReadBooksFromRecents ||
+      setting.valuePtr == &CrossPointSettings::moveFinishedToReadFolder) {
+    return SettingsSection::Library;
+  }
+  if (setting.valuePtr == &CrossPointSettings::sleepTimeoutMinutes) return SettingsSection::Display;
+  if (setting.category == StrId::STR_CAT_DISPLAY) return SettingsSection::Display;
+  if (setting.category == StrId::STR_CAT_READER) return SettingsSection::Reader;
+  if (setting.category == StrId::STR_CAT_CONTROLS) return SettingsSection::Controls;
+  if (setting.category == StrId::STR_CAT_SYSTEM) return SettingsSection::General;
+  return SettingsSection::End;
 }
 
+// The shared long-press setting deliberately appears in both button groups.
+bool belongsToControlsGroup(const SettingInfo& setting, ControlsGroup group) {
+  const auto field = setting.valuePtr;
+  const bool power =
+      setting.key && (std::strcmp(setting.key, "shortPwrBtn") == 0 || std::strcmp(setting.key, "doublePwrBtn") == 0);
+  const bool menu = setting.key && std::strcmp(setting.key, "longPressMenuFunction") == 0;
+  const bool shared = field == &CrossPointSettings::longPressButtonBehavior;
+  switch (group) {
+    case ControlsGroup::Power:
+      return power;
+    case ControlsGroup::Front:
+      return shared || menu || field == &CrossPointSettings::frontButtonFollowOrientation ||
+             field == &CrossPointSettings::backShortToFileBrowser;
+    case ControlsGroup::Side:
+      return shared || field == &CrossPointSettings::sideButtonLayout ||
+             field == &CrossPointSettings::sideButtonFollowOrientation;
+    case ControlsGroup::Touch:
+      return field == &CrossPointSettings::touchReaderControls || field == &CrossPointSettings::nextPageSwipe ||
+             field == &CrossPointSettings::prevPageSwipe || field == &CrossPointSettings::menuSwipeUp ||
+             field == &CrossPointSettings::edgeLightSwipes;
+    case ControlsGroup::Root:
+      return !belongsToControlsGroup(setting, ControlsGroup::Power) &&
+             !belongsToControlsGroup(setting, ControlsGroup::Front) &&
+             !belongsToControlsGroup(setting, ControlsGroup::Side) &&
+             !belongsToControlsGroup(setting, ControlsGroup::Touch);
+  }
+  return false;
+}
+
+// Device-only action rows added per section, beyond the shared list.
+constexpr size_t EXTRA_ROWS_PER_SECTION = 6;
+
+// One row of the Inkpot single list: a shared setting by key, or an action. A name on a
+// shared setting replaces its own, for labels that only make sense in their submenu.
+struct SingleListRow {
+  StrId heading;
+  const char* key;
+  StrId name = StrId::STR_NONE_OPT;
+  SettingAction action = SettingAction::None;
+};
+
+constexpr SingleListRow SINGLE_LIST_ROWS[] = {
+    {StrId::STR_CAT_DISPLAY, "sleepScreen"},
+    {StrId::STR_CAT_DISPLAY, "sleepScreenCoverMode"},
+    {StrId::STR_CAT_DISPLAY, "sleepScreenCoverFilter"},
+    {StrId::STR_CAT_DISPLAY, nullptr, StrId::STR_NEXT_WALLPAPER, SettingAction::NextWallpaper},
+    {StrId::STR_CAT_DISPLAY, "statusBarChapterPageCount"},
+    {StrId::STR_CAT_DISPLAY, nullptr, StrId::STR_CUSTOMISE_STATUS_BAR, SettingAction::CustomiseStatusBar},
+    {StrId::STR_CAT_DISPLAY, "hideBatteryPercentage"},
+    {StrId::STR_CAT_DISPLAY, "refreshFrequency"},
+    {StrId::STR_CAT_READER, "fontFamily"},
+    {StrId::STR_CAT_READER, "fontSize"},
+    {StrId::STR_CAT_READER, "lineHeight"},
+    {StrId::STR_CAT_READER, "screenMargin"},
+    {StrId::STR_CAT_READER, "paragraphAlignment"},
+    {StrId::STR_CAT_READER, "hyphenationEnabled"},
+    {StrId::STR_CAT_READER, "orientation"},
+    {StrId::STR_CAT_READER, "extraParagraphSpacing"},
+    {StrId::STR_CAT_READER, "textAntiAliasing"},
+    {StrId::STR_CAT_READER, nullptr, StrId::STR_MANAGE_FONTS, SettingAction::DownloadFonts},
+    {StrId::STR_CAT_CONTROLS, nullptr, StrId::STR_REMAP_FRONT_BUTTONS, SettingAction::RemapFrontButtons},
+    {StrId::STR_CAT_CONTROLS, "sideButtonLayout", StrId::STR_SIDE_BUTTONS},
+    {StrId::STR_CAT_CONTROLS, "longPressButtonBehavior"},
+    {StrId::STR_CAT_CONTROLS, "shortPwrBtn", StrId::STR_POWER_BUTTON_CLICK},
+    {StrId::STR_CAT_SYSTEM, "sleepTimeoutMinutes"},
+    {StrId::STR_CAT_SYSTEM, nullptr, StrId::STR_KOREADER_SYNC, SettingAction::KOReaderSync},
+    {StrId::STR_CAT_SYSTEM, nullptr, StrId::STR_OPDS_SERVERS, SettingAction::OPDSBrowser},
+    {StrId::STR_CAT_SYSTEM, nullptr, StrId::STR_CLEAR_READING_CACHE, SettingAction::ClearCache},
+    {StrId::STR_CAT_SYSTEM, nullptr, StrId::STR_CHECK_UPDATES, SettingAction::CheckForUpdates},
+    {StrId::STR_CAT_SYSTEM, nullptr, StrId::STR_SD_FIRMWARE_UPDATE, SettingAction::SdFirmwareUpdate},
+    {StrId::STR_CAT_SYSTEM, nullptr, StrId::STR_MORE_SETTINGS, SettingAction::MoreSettings},
+};
+}  // namespace
+
+void SettingsActivity::rebuildSingleList() {
+  const auto wants = [](const char* key) {
+    return key && std::any_of(std::begin(SINGLE_LIST_ROWS), std::end(SINGLE_LIST_ROWS),
+                              [key](const SingleListRow& row) { return row.key && std::strcmp(row.key, key) == 0; });
+  };
+  std::vector<SettingInfo> shared;
+  shared.reserve(std::size(SINGLE_LIST_ROWS));
+  forEachSetting(&sdFontSystem.registry(), nullptr, wants,
+                 [&shared](SettingInfo& setting) { shared.push_back(std::move(setting)); });
+
+  settings.clear();
+  settings.reserve(std::size(SINGLE_LIST_ROWS));
+  rowHeadings_.clear();
+  rowHeadings_.reserve(std::size(SINGLE_LIST_ROWS));
+  StrId lastHeading = StrId::STR_NONE_OPT;
+  for (const SingleListRow& row : SINGLE_LIST_ROWS) {
+    if (row.key) {
+      const auto match = std::find_if(shared.begin(), shared.end(), [&row](const SettingInfo& setting) {
+        return setting.key && std::strcmp(setting.key, row.key) == 0;
+      });
+      if (match == shared.end()) continue;  // hidden on this board
+      settings.push_back(std::move(*match));
+      match->key = nullptr;
+      if (row.name != StrId::STR_NONE_OPT) settings.back().nameId = row.name;
+    } else {
+      settings.push_back(SettingInfo::Action(row.name, row.action));
+    }
+    rowHeadings_.push_back(row.heading == lastHeading ? StrId::STR_NONE_OPT : row.heading);
+    lastHeading = row.heading;
+  }
+  rebuildRowItems();
+}
+
+void SettingsActivity::rebuildSettings() {
+  // Pick up any fonts uploaded/deleted over the web server since the last
+  // reader activity ran — otherwise the font-family picker shows stale list.
+  sdFontSystem.refreshIfDirty();
+
+  if (isSingleList()) {
+    rebuildSingleList();
+    return;
+  }
+
+  // Rescan /dictionaries on every rebuild to pick up dictionaries copied to the
+  // SD card since the last visit. Only the Reader section shows the row.
+  std::vector<DictionaryEntry> dictionaries;
+  if (section == SettingsSection::Reader) DictionaryRegistry::discover(dictionaries);
+
+  auto all = getSettingsList(&sdFontSystem.registry(), &dictionaries);
+
+  const auto include = [this](const SettingInfo& setting) {
+    return sectionFor(setting) == section && showOnDevice(setting) &&
+           (section != SettingsSection::Controls || belongsToControlsGroup(setting, controlsGroup));
+  };
+  const size_t count = std::count_if(all.begin(), all.end(), include);
+  settings.clear();
+  settings.reserve(count + EXTRA_ROWS_PER_SECTION);
+
+  const auto addAction = [this](SettingsSection target, StrId name, SettingAction action) {
+    if (target == section) settings.push_back(SettingInfo::Action(name, action));
+  };
+
+  // Language leads so a user stuck in an unfamiliar language finds it first.
+  addAction(SettingsSection::General, StrId::STR_LANGUAGE, SettingAction::Language);
+  addAction(SettingsSection::General, StrId::STR_KEYBOARD_LAYOUTS, SettingAction::KeyboardLayouts);
+#if CROSSPOINT_DESSEN_APPS
+  addAction(SettingsSection::Display, StrId::STR_HOME_LAUNCHER, SettingAction::HomeApp);
+#endif
+  addAction(SettingsSection::Reader, StrId::STR_TEXT_SETTINGS, SettingAction::TextSettings);
+  addAction(SettingsSection::Reader, StrId::STR_MANAGE_FONTS, SettingAction::DownloadFonts);
+  if (section == SettingsSection::Controls) {
+    // Remapping assigns four roles to four distinct physical front keys.
+    const bool canRemapFront = !BoardConfig::hasTouch() && BoardConfig::hasHorizontalKeys();
+    if (controlsGroup == ControlsGroup::Root) {
+#if FREEINK_CAP_TOUCH
+      if (BoardConfig::hasHomeKey()) {
+        addAction(section, StrId::STR_HOME_BUTTON, SettingAction::HomeButton);
+      }
+#endif
+      const auto addGroup = [&](ControlsGroup group, StrId title, SettingAction action) {
+        if (std::any_of(all.begin(), all.end(),
+                        [&](const SettingInfo& setting) {
+                          return sectionFor(setting) == section && showOnDevice(setting) &&
+                                 belongsToControlsGroup(setting, group);
+                        }) ||
+            (group == ControlsGroup::Front && canRemapFront)) {
+          addAction(section, title, action);
+        }
+      };
+      addGroup(ControlsGroup::Power, StrId::STR_POWER_BUTTON, SettingAction::ControlsPower);
+      if (!BoardConfig::hasTouch()) {
+        addGroup(ControlsGroup::Front, StrId::STR_FRONT_BUTTONS, SettingAction::ControlsFront);
+      }
+      addGroup(ControlsGroup::Side, StrId::STR_SIDE_BUTTONS, SettingAction::ControlsSide);
+      addGroup(ControlsGroup::Touch, StrId::STR_TAPS_AND_GESTURES, SettingAction::ControlsTouch);
+    } else if (controlsGroup == ControlsGroup::Front && canRemapFront) {
+      addAction(section, StrId::STR_REMAP_FRONT_BUTTONS, SettingAction::RemapFrontButtons);
+    }
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+    if (controlsGroup == ControlsGroup::Side) {
+      addAction(section, StrId::STR_SHORTCUT_BUTTON, SettingAction::ShortcutButton);
+    }
+#endif
+#if FREEINK_CAP_TOUCH
+    if (controlsGroup == ControlsGroup::Touch && BoardConfig::hasTouch()) {
+      addAction(section, StrId::STR_TAP_ZONES, SettingAction::TapZones);
+    }
+#endif
+  }
+
+  for (auto& setting : all) {
+    if (!include(setting)) continue;
+    if (section == SettingsSection::Controls && setting.valuePtr == &CrossPointSettings::longPressButtonBehavior) {
+      setting.nameId = StrId::STR_PAGE_TURN_LONG_PRESS;
+    }
+    const bool isUiTheme = setting.nameId == StrId::STR_UI_THEME;
+    settings.push_back(std::move(setting));
+    if (isUiTheme) addAction(SettingsSection::Display, StrId::STR_UI_FONT, SettingAction::UiFont);
+  }
+
+  if (section == SettingsSection::Controls && controlsGroup == ControlsGroup::Front) {
+    for (const char* key : {"longPressButtonBehavior", "longPressMenuFunction"}) {
+      const auto row = std::find_if(settings.begin(), settings.end(), [key](const SettingInfo& setting) {
+        return setting.key && std::strcmp(setting.key, key) == 0;
+      });
+      if (row != settings.end()) std::rotate(row, row + 1, settings.end());
+    }
+  }
+
+#if FREEINK_DEVICE_EEGO_A4
+  if (BoardConfig::isEegoA4()) {
+    addAction(SettingsSection::Display, StrId::STR_EEGO_A4_CALIBRATE_DISPLAY, SettingAction::CalibrateDisplay);
+  }
+#endif
+
+  // Clock configuration only exists where the RTC probe found hardware.
+  if (halClock.isAvailable()) {
+    addAction(SettingsSection::General, StrId::STR_CLOCK, SettingAction::ClockSettings);
+  }
+  addAction(SettingsSection::Reader, StrId::STR_CUSTOMISE_STATUS_BAR, SettingAction::CustomiseStatusBar);
+  addAction(SettingsSection::Reader, StrId::STR_CLEAR_READING_CACHE, SettingAction::ClearCache);
+
+  addAction(SettingsSection::Library, StrId::STR_LIBRARY_REBUILD, SettingAction::RefreshLibrary);
+
+  addAction(SettingsSection::Network, StrId::STR_WIFI_NETWORKS, SettingAction::Network);
+  if (bleturner::status().compiledIn) {
+    addAction(SettingsSection::Network, StrId::STR_BT_PAGE_TURNER, SettingAction::Bluetooth);
+  }
+  addAction(SettingsSection::Network, StrId::STR_KOREADER_SYNC, SettingAction::KOReaderSync);
+  addAction(SettingsSection::Network, StrId::STR_OPDS_SERVERS, SettingAction::OPDSBrowser);
+  addAction(SettingsSection::Network, StrId::STR_PLUGINS, SettingAction::Plugins);
+
+  // OTA fetches this board's own release asset (see OtaUpdater); boards whose
+  // asset isn't published yet just report no update available. The Picco's
+  // stock layout has one app slot (partitions_picco.csv), so it cannot update
+  // itself either way.
+  if (!BoardConfig::isPicco()) {
+    addAction(SettingsSection::General, StrId::STR_CHECK_UPDATES, SettingAction::CheckForUpdates);
+    addAction(SettingsSection::General, StrId::STR_SD_FIRMWARE_UPDATE, SettingAction::SdFirmwareUpdate);
+  }
+  addAction(SettingsSection::General, StrId::STR_ABOUT, SettingAction::About);
+  rebuildRowItems();
+}
+
+SettingsActivity::SettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+                                   const SettingsSection section, const ControlsGroup controlsGroup)
+    : UiListActivity("Settings", renderer, mappedInput), section(section), controlsGroup(controlsGroup) {}
+
 void SettingsActivity::onEnter() {
-  Activity::onEnter();
-  renderingMutex = xSemaphoreCreateMutex();
+  UiListActivity::onEnter();
 
-  buildSettingsItems();
-  selectedItemIndex = getFirstSelectableIndex();
+  preserveQuickResumeTimeoutOn =
+      SETTINGS.quickResumeSleepScreen == CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT;
+  quickResumeTimeoutAutoEnabled = false;
+  syncQuickResumeTimeoutForSleepScreen(/*sleepScreenChanged=*/true, /*quickResumeTimeoutChanged=*/false);
 
-  // Trigger first update
-  updateRequired = true;
-
-  xTaskCreate(&SettingsActivity::taskTrampoline, "SettingsActivityTask",
-              4096,               // Stack size
-              this,               // Parameters
-              1,                  // Priority
-              &displayTaskHandle  // Task handle
-  );
+  rebuildSettings();
 }
 
 void SettingsActivity::onExit() {
-  ActivityWithSubactivity::onExit();
-
-  // Wait until not rendering to delete task to avoid killing mid-instruction to EPD
-  xSemaphoreTake(renderingMutex, portMAX_DELAY);
-  if (displayTaskHandle) {
-    vTaskDelete(displayTaskHandle);
-    displayTaskHandle = nullptr;
-  }
-  vSemaphoreDelete(renderingMutex);
-  renderingMutex = nullptr;
+  UiListActivity::onExit();
+  // The single list is a root screen, so nothing below it re-applies a changed theme.
+  if (isSingleList()) UITheme::getInstance().reload();
 }
 
-void SettingsActivity::loop() {
-  if (subActivity) {
-    subActivity->loop();
-    return;
-  }
-
-  // Handle setting selection
-  if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
-    toggleCurrentSetting();
-    updateRequired = true;
-    return;
-  }
-
-  if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
-    SETTINGS.saveToFile();
+void SettingsActivity::onBackButton() {
+  if (isSingleList()) {
     onGoHome();
-    return;
-  }
-
-  // Handle navigation
-  if (mappedInput.wasPressed(MappedInputManager::Button::Up) ||
-      mappedInput.wasPressed(MappedInputManager::Button::Left)) {
-    const int nextIndex = findNextSelectableIndex(selectedItemIndex, -1);
-    if (nextIndex != selectedItemIndex) {
-      selectedItemIndex = nextIndex;
-      updateRequired = true;
-    }
-  } else if (mappedInput.wasPressed(MappedInputManager::Button::Down) ||
-             mappedInput.wasPressed(MappedInputManager::Button::Right)) {
-    const int nextIndex = findNextSelectableIndex(selectedItemIndex, 1);
-    if (nextIndex != selectedItemIndex) {
-      selectedItemIndex = nextIndex;
-      updateRequired = true;
-    }
+  } else {
+    UiListActivity::onBackButton();
   }
 }
 
-void SettingsActivity::toggleCurrentSetting() {
-  if (!isSelectableIndex(selectedItemIndex)) {
+// Rebuilds rowValues_/rowItems_ (label + actionValue) for settings.
+// Structural — call only when the setting list changes, never from
+// buildScreen(), which only refreshes rowValues_ content and rowItems_[].value
+// pointers in place.
+void SettingsActivity::rebuildRowItems() {
+  rowValues_.assign(settings.size(), std::string());
+  rowItems_.clear();
+  rowItems_.reserve(settings.size());
+  for (size_t i = 0; i < settings.size(); i++) {
+    fui::ListItem item;
+    item.label = I18N.get(settings[i].nameId);
+    item.actionValue = static_cast<int16_t>(i);
+    if (i < rowHeadings_.size() && rowHeadings_[i] != StrId::STR_NONE_OPT) {
+      item.sectionHeading = I18N.get(rowHeadings_[i]);
+    }
+    rowItems_.push_back(item);
+  }
+}
+
+const char* SettingsActivity::headerTitle() const {
+  switch (controlsGroup) {
+    case ControlsGroup::Power:
+      return tr(STR_POWER_BUTTON);
+    case ControlsGroup::Front:
+      return tr(STR_FRONT_BUTTONS);
+    case ControlsGroup::Side:
+      return tr(STR_SIDE_BUTTONS);
+    case ControlsGroup::Touch:
+      return tr(STR_TAPS_AND_GESTURES);
+    case ControlsGroup::Root:
+      break;
+  }
+  if (isSingleList()) return tr(STR_SETTINGS_TITLE);
+  return I18N.get(SETTINGS_SECTION_TITLES[static_cast<size_t>(section)]);
+}
+
+void SettingsActivity::activateIndex(const int index) {
+  if (optionPopup.isActive()) return;
+  // Most rows repaint a different surface (popup, sub-activity, new value);
+  // a lingering tap flash would gray an unrelated element.
+  app.clearTapFlash();
+  nav.selected = index;
+  toggleSelectedSetting();
+  requestUpdate();
+}
+
+void SettingsActivity::applyUiSettingChange(uint8_t CrossPointSettings::* valuePtr) {
+  // Theme changes take effect immediately, on this screen — reload the theme
+  // and re-derive the app's tokens so the very next repaint is in the new look.
+  if (valuePtr != &CrossPointSettings::uiTheme) {
+    return;
+  }
+  UITheme::getInstance().reload();
+  // Re-derive the shared tokens for the new look; the gate stays closed until
+  // the repaint that rebuilds the interaction table in the new layout.
+  resetUi();
+}
+
+bool SettingsActivity::handleCustomInput() {
+  return optionPopup.handleInput(mappedInput, [this] { requestUpdate(); });
+}
+
+void SettingsActivity::toggleSelectedSetting() {
+  mappedInput.resetHomeButtonInput();
+  const int selectedSetting = nav.selected;
+  if (selectedSetting < 0 || selectedSetting >= static_cast<int>(settings.size())) {
     return;
   }
 
-  const auto& item = settingsItems[selectedItemIndex];
-  const auto& setting = *(item.setting);
+  const auto& setting = settings[selectedSetting];
+  const bool sleepScreenChanged = setting.valuePtr == &CrossPointSettings::sleepScreen;
+  const bool quickResumeTimeoutChanged = setting.valuePtr == &CrossPointSettings::quickResumeSleepScreen;
+
+  if (setting.nameId == StrId::STR_TIME_TO_SLEEP) {
+    openSleepTimeoutPicker();
+    return;
+  }
 
   if (setting.type == SettingType::TOGGLE && setting.valuePtr != nullptr) {
+    // Toggle the boolean value using the member pointer
     const bool currentValue = SETTINGS.*(setting.valuePtr);
     SETTINGS.*(setting.valuePtr) = !currentValue;
   } else if (setting.type == SettingType::ENUM && setting.valuePtr != nullptr) {
     const uint8_t currentValue = SETTINGS.*(setting.valuePtr);
-    SETTINGS.*(setting.valuePtr) = (currentValue + 1) % static_cast<uint8_t>(setting.enumValues.size());
+    const auto enumLabels = setting.enumLabels();
+    if (enumLabels.size() > 2) {
+      const auto valuePtr = setting.valuePtr;
+      optionPopup.show(setting.nameId, enumLabels.data(), static_cast<int>(enumLabels.size()), currentValue,
+                       [this, valuePtr, sleepScreenChanged, quickResumeTimeoutChanged](int idx) {
+                         SETTINGS.*valuePtr = idx;
+                         syncQuickResumeTimeoutForSleepScreen(sleepScreenChanged, quickResumeTimeoutChanged);
+                         SETTINGS.saveToFile();
+                         rebuildSettings();
+                         applyUiSettingChange(valuePtr);
+                       });
+      requestUpdate();
+      return;
+    }
+    SETTINGS.*(setting.valuePtr) = (currentValue + 1) % static_cast<uint8_t>(enumLabels.size());
+  } else if (setting.type == SettingType::ENUM && setting.valueGetter && setting.valueSetter) {
+    const uint8_t totalValues = setting.enumStringValues.empty()
+                                    ? static_cast<uint8_t>(setting.enumLabels().size())
+                                    : static_cast<uint8_t>(setting.enumStringValues.size());
+    const uint8_t cur = setting.valueGetter();
+    if (totalValues > 2) {
+      const auto valueSetter = setting.valueSetter;
+      auto onSelect = [this, valueSetter, sleepScreenChanged, quickResumeTimeoutChanged](int idx) {
+        valueSetter(idx);
+        syncQuickResumeTimeoutForSleepScreen(sleepScreenChanged, quickResumeTimeoutChanged);
+        SETTINGS.saveToFile();
+        rebuildSettings();
+      };
+      if (!setting.enumStringValues.empty()) {
+        optionPopup.show(setting.nameId, setting.enumStringValues, cur, std::move(onSelect));
+      } else {
+        const auto enumLabels = setting.enumLabels();
+        optionPopup.show(setting.nameId, enumLabels.data(), static_cast<int>(enumLabels.size()), cur,
+                         std::move(onSelect));
+      }
+      requestUpdate();
+      return;
+    }
+    setting.valueSetter((cur + 1) % totalValues);
   } else if (setting.type == SettingType::VALUE && setting.valuePtr != nullptr) {
     const int8_t currentValue = SETTINGS.*(setting.valuePtr);
     if (currentValue + setting.valueRange.step > setting.valueRange.max) {
@@ -167,223 +484,479 @@ void SettingsActivity::toggleCurrentSetting() {
       SETTINGS.*(setting.valuePtr) = currentValue + setting.valueRange.step;
     }
   } else if (setting.type == SettingType::ACTION) {
-    if (strcmp(setting.name, "KOReader Sync") == 0) {
-      xSemaphoreTake(renderingMutex, portMAX_DELAY);
-      exitActivity();
-      enterNewActivity(new KOReaderSettingsActivity(renderer, mappedInput, [this] {
-        exitActivity();
-        updateRequired = true;
-      }));
-      xSemaphoreGive(renderingMutex);
-      return;
-    }
-    if (strcmp(setting.name, "OPDS Browser") == 0) {
-      xSemaphoreTake(renderingMutex, portMAX_DELAY);
-      exitActivity();
-      enterNewActivity(new CalibreSettingsActivity(renderer, mappedInput, [this] {
-        exitActivity();
-        updateRequired = true;
-      }));
-      xSemaphoreGive(renderingMutex);
-      return;
-    }
-    if (strcmp(setting.name, "Clear Cache") == 0) {
-      xSemaphoreTake(renderingMutex, portMAX_DELAY);
-      exitActivity();
-      enterNewActivity(new ClearCacheActivity(renderer, mappedInput, [this] {
-        exitActivity();
-        updateRequired = true;
-      }));
-      xSemaphoreGive(renderingMutex);
-      return;
-    }
-    if (strcmp(setting.name, "Check for updates") == 0) {
-      xSemaphoreTake(renderingMutex, portMAX_DELAY);
-      exitActivity();
-      enterNewActivity(new OtaUpdateActivity(renderer, mappedInput, [this] {
-        exitActivity();
-        updateRequired = true;
-      }));
-      xSemaphoreGive(renderingMutex);
-      return;
-    }
-    if (strcmp(setting.name, "Next Wallpaper") == 0) {
-      std::vector<std::string> files;
-      if (listCustomWallpapers(files)) {
-        size_t nextIndex = APP_STATE.lastSleepImage + 1;
-        if (nextIndex >= files.size()) {
-          nextIndex = 0;
+    auto resultHandler = [this](const ActivityResult&) { SETTINGS.saveToFile(); };
+
+    switch (setting.action) {
+      case SettingAction::ControlsPower:
+      case SettingAction::ControlsFront:
+      case SettingAction::ControlsSide:
+      case SettingAction::ControlsTouch: {
+        ControlsGroup group = ControlsGroup::Root;
+        switch (setting.action) {
+          case SettingAction::ControlsPower:
+            group = ControlsGroup::Power;
+            break;
+          case SettingAction::ControlsFront:
+            group = ControlsGroup::Front;
+            break;
+          case SettingAction::ControlsSide:
+            group = ControlsGroup::Side;
+            break;
+          case SettingAction::ControlsTouch:
+            group = ControlsGroup::Touch;
+            break;
+          default:
+            break;  // Only the four group actions reach this branch.
         }
-        APP_STATE.lastSleepImage = nextIndex;
-        APP_STATE.saveToFile();
+        // The activity stack owns the child until Back returns to this menu.
+        auto activity = makeUniqueNoThrow<SettingsActivity>(renderer, mappedInput, SettingsSection::Controls, group);
+        if (!activity) {
+          LOG_ERR("SET", "OOM: Controls settings (%u bytes)", static_cast<unsigned>(sizeof(SettingsActivity)));
+          return;
+        }
+        startActivityForResult(std::move(activity), [this](const ActivityResult&) { requestUpdate(); });
+        return;
       }
+#if FREEINK_CAP_TOUCH
+      case SettingAction::HomeButton:
+        openButtonGestures(home_button::SCREEN);
+        return;
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+      case SettingAction::ShortcutButton:
+        openButtonGestures(shortcut_button::SCREEN);
+        return;
+#endif
+      case SettingAction::TapZones: {
+        auto activity = makeUniqueNoThrow<TapZonesSettingsActivity>(renderer, mappedInput);
+        if (!activity) {
+          LOG_ERR("SET", "OOM: Tap zones settings");
+          return;
+        }
+        startActivityForResult(std::move(activity), [this](const ActivityResult&) { requestUpdate(); });
+        return;
+      }
+#endif
+      case SettingAction::RemapFrontButtons:
+        startActivityForResult(std::make_unique<ButtonRemapActivity>(renderer, mappedInput), resultHandler);
+        break;
+      case SettingAction::CustomiseStatusBar:
+        startActivityForResult(std::make_unique<StatusBarSettingsActivity>(renderer, mappedInput), resultHandler);
+        break;
+      case SettingAction::ClockSettings:
+        if (auto activity = makeUniqueNoThrow<ClockSettingsActivity>(renderer, mappedInput)) {
+          startActivityForResult(std::move(activity), resultHandler);
+        } else {
+          LOG_ERR("SETTINGS", "OOM: ClockSettingsActivity");
+        }
+        break;
+      case SettingAction::KOReaderSync:
+        startActivityForResult(std::make_unique<KOReaderSettingsActivity>(renderer, mappedInput), resultHandler);
+        break;
+      case SettingAction::OPDSBrowser:
+        startActivityForResult(std::make_unique<OpdsServerListActivity>(renderer, mappedInput), resultHandler);
+        break;
+      case SettingAction::Network: {
+        auto activity = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, false);
+        if (!activity) {
+          LOG_ERR("SETTINGS", "OOM: WifiSelectionActivity");
+          return;
+        }
+        startActivityForResult(std::move(activity), [](const ActivityResult&) {
+          SETTINGS.saveToFile();
+          // Every other WiFi consumer hands the radio to a session it owns;
+          // these rows only save credentials, so nothing here would ever
+          // release the driver's heap. The scan alone brings it up, so tear
+          // down whether or not the user joined a network.
+          if (WiFi.getMode() == WIFI_MODE_NULL) return;
+          WiFi.disconnect(false);
+          delay(30);
+          // Unlike the onExit() teardowns, this runs from the loop task with
+          // no lock held; the restart popup paints straight to the panel.
+          RenderLock lock;
+          silentRestartToSettings();
+        });
+        break;
+      }
+      case SettingAction::Bluetooth: {
+        auto activity = makeUniqueNoThrow<BleSettingsActivity>(renderer, mappedInput);
+        if (!activity) {
+          LOG_ERR("SETTINGS", "OOM: BleSettingsActivity");
+          return;
+        }
+        startActivityForResult(std::move(activity), resultHandler);
+        break;
+      }
+      case SettingAction::ClearCache:
+        startActivityForResult(std::make_unique<ClearCacheActivity>(renderer, mappedInput), resultHandler);
+        break;
+      case SettingAction::RefreshLibrary: {
+        // Blocking, like the Library screen's own rebuild: the walk needs the
+        // card to itself, so the render task stays locked out.
+        RenderLock lock;
+        GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
+        library::BuildStats stats;
+        const bool ok = library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0);
+        if (!ok) LOG_ERR("SET", "library index build failed");
+        GUI.drawPopup(renderer, ok ? tr(STR_LIBRARY_REBUILD_DONE) : tr(STR_LIBRARY_REBUILD_FAILED));
+        delay(1000);
+        requestUpdate();
+        break;
+      }
+      case SettingAction::CheckForUpdates:
+        startActivityForResult(std::make_unique<OtaUpdateActivity>(renderer, mappedInput), resultHandler);
+        break;
+      case SettingAction::SdFirmwareUpdate:
+        startActivityForResult(std::make_unique<SdFirmwareUpdateActivity>(renderer, mappedInput), resultHandler);
+        break;
+      case SettingAction::DownloadFonts:
+        startActivityForResult(std::make_unique<FontDownloadActivity>(renderer, mappedInput),
+                               [this](const ActivityResult&) {
+                                 SETTINGS.saveToFile();
+                                 rebuildSettings();
+                               });
+        break;
+      case SettingAction::TextSettings:
+        startActivityForResult(std::make_unique<TextSettingsActivity>(renderer, mappedInput, &sdFontSystem.registry(),
+                                                                      TextSettingsActivity::Tab::Family),
+                               [this](const ActivityResult&) {
+                                 // TextSettingsActivity saves on each change; no save needed here.
+                                 rebuildSettings();
+                               });
+        break;
+      case SettingAction::Language:
+        // Row labels are translated once in rebuildRowItems() and don't
+        // re-run on Pop (see ActivityManager::loop()), so a language switch
+        // needs an explicit rebuild here rather than the generic resultHandler.
+        startActivityForResult(std::make_unique<LanguageSelectActivity>(renderer, mappedInput),
+                               [this](const ActivityResult&) {
+                                 SETTINGS.saveToFile();
+                                 rebuildSettings();
+                               });
+        break;
+#if CROSSPOINT_DESSEN_APPS
+      case SettingAction::HomeApp: {
+        const std::vector<HomeApp> apps = scanHomeApps();
+        std::vector<std::string> options;
+        options.reserve(apps.size() + 1);
+        options.emplace_back("Default (CrossPoint)");
+        int current = 0;
+        for (size_t i = 0; i < apps.size(); i++) {
+          options.push_back(apps[i].title);
+          if (apps[i].appPath == SETTINGS.customHomeApp) current = static_cast<int>(i) + 1;
+        }
+        optionPopup.show(StrId::STR_HOME_LAUNCHER, options, current, [this, apps](const int idx) {
+          if (idx <= 0 || idx > static_cast<int>(apps.size())) {
+            SETTINGS.customHomeApp[0] = '\0';
+          } else {
+            strncpy(SETTINGS.customHomeApp, apps[idx - 1].appPath.c_str(), sizeof(SETTINGS.customHomeApp) - 1);
+            SETTINGS.customHomeApp[sizeof(SETTINGS.customHomeApp) - 1] = '\0';
+          }
+          SETTINGS.saveToFile();
+          rebuildSettings();
+        });
+        requestUpdate();
+        return;
+      }
+#endif
+#if FREEINK_DEVICE_EEGO_A4
+      case SettingAction::CalibrateDisplay: {
+        const char* const options[] = {tr(STR_CANCEL), tr(STR_CONFIRM)};
+        optionPopup.showMessage(
+            tr(STR_EEGO_A4_CALIBRATE_DISPLAY), tr(STR_EEGO_A4_CALIBRATE_DISPLAY_PROMPT), options, 2, 0,
+            [this](int selection) {
+              if (selection != 1) return;
+              // Keep other renders off the panel until the measurement finishes.
+              RenderLock lock;
+              renderer.clearScreen();
+              GUI.drawPopup(renderer, tr(STR_EEGO_A4_CALIBRATING_DISPLAY));
+              const auto median = display.calibrateVcom();
+              if (median) {
+                LOG_INF("SET", "Display calibration saved: VCOM 0x%02X", static_cast<unsigned>(median));
+              } else {
+                LOG_ERR("SET",
+                        "Display calibration failed; previous setting kept. On early failure, check panel response.");
+              }
+              const char* const done[] = {tr(STR_OK_BUTTON)};
+              optionPopup.showMessage(tr(STR_EEGO_A4_CALIBRATE_DISPLAY),
+                                      median ? tr(STR_DONE) : tr(STR_ERROR_GENERAL_FAILURE), done, 1, 0, nullptr);
+              redrawPopupBackground = true;
+            });
+        break;
+      }
+#endif
+      case SettingAction::UiFont: {
+        const auto& families = sdFontSystem.registry().getFamilies();
+        std::vector<std::string> options;
+        options.reserve(families.size() + 1);
+        options.emplace_back(tr(STR_DEFAULT_VALUE));
+        int current = 0;
+        for (const auto& fam : families) {
+          if (!SdCardFontSystem::supportsUiFont(fam)) continue;
+          if (fam.name == sdFontSystem.activeUiFontName()) current = static_cast<int>(options.size());
+          options.push_back(fam.name);
+        }
+        optionPopup.show(StrId::STR_UI_FONT, std::move(options), current, [this](const int idx) {
+          const char* name = idx == 0 ? "" : optionPopup.optionLabel(idx);
+          bool applied;
+          {
+            RenderLock lock;
+            if (strcmp(name, sdFontSystem.activeUiFontName()) == 0 && strcmp(name, SETTINGS.uiFontFamilyName) == 0)
+              return;
+            char previous[sizeof(SETTINGS.uiFontFamilyName)];
+            snprintf(previous, sizeof(previous), "%s", sdFontSystem.activeUiFontName());
+            applied = sdFontSystem.applyUiFont(renderer, name);
+            if (!applied && previous[0] != '\0') sdFontSystem.applyUiFont(renderer, previous);
+            resetUi();
+            if (!applied) {
+              const char* const errorOptions[] = {tr(STR_OK_BUTTON)};
+              optionPopup.showMessage("", tr(STR_UI_FONT_LOAD_FAILED), errorOptions, 1, 0, nullptr);
+              redrawPopupBackground = true;
+            }
+          }
+          if (!applied) return;
+          if (strcmp(name, SETTINGS.uiFontFamilyName) != 0) {
+            snprintf(SETTINGS.uiFontFamilyName, sizeof(SETTINGS.uiFontFamilyName), "%s", name);
+            SETTINGS.saveToFile();
+          }
+          rebuildSettings();
+        });
+        requestUpdate();
+        return;
+      }
+      case SettingAction::Plugins: {
+        static constexpr StrId OPTIONS[] = {StrId::STR_ENABLED, StrId::STR_DISABLED, StrId::STR_CANCEL};
+        optionPopup.show(StrId::STR_PLUGINS, OPTIONS, 3, SETTINGS.pluginsEnabled ? 0 : 1, [this](const int idx) {
+          if (idx == 2) return;
+          SETTINGS.pluginsEnabled = idx == 0 ? 1 : 0;
+          // Turning plugins on brings back a dismissed Plugin Hub install row.
+          if (SETTINGS.pluginsEnabled) SETTINGS.pluginHubPromptHidden = 0;
+          SETTINGS.saveToFile();
+          // Applies to event delivery now, not after a reboot.
+          pluginevents::refreshSubscriptions();
+          rebuildSettings();
+        });
+        requestUpdate();
+        return;
+      }
+      case SettingAction::KeyboardLayouts:
+        if (auto activity = makeUniqueNoThrow<KeyboardLayoutsActivity>(renderer, mappedInput)) {
+          startActivityForResult(std::move(activity), nullptr);
+        } else {
+          LOG_ERR("SETTINGS", "OOM: KeyboardLayoutsActivity");
+        }
+        break;
+      case SettingAction::About:
+        if (auto activity = makeUniqueNoThrow<AboutActivity>(renderer, mappedInput)) {
+          startActivityForResult(std::move(activity), nullptr);
+        } else {
+          LOG_ERR("SETTINGS", "OOM: AboutActivity");
+        }
+        break;
+      case SettingAction::NextWallpaper: {
+        // The render task reads fonts from the card; keep it off while the folder is walked.
+        RenderLock lock;
+        wallpapers::selectNext();
+        break;
+      }
+      case SettingAction::MoreSettings: {
+        auto activity = makeUniqueNoThrow<SettingsListActivity>(renderer, mappedInput, SettingsSection::End,
+                                                                /*nested=*/true);
+        if (!activity) {
+          LOG_ERR("SET", "OOM: SettingsListActivity");
+          return;
+        }
+        startActivityForResult(std::move(activity), [this](const ActivityResult&) {
+          rebuildSettings();
+          // The theme can change in there.
+          resetUi();
+          requestUpdate();
+        });
+        break;
+      }
+      case SettingAction::None:
+        // Do nothing
+        break;
     }
+    return;  // Results will be handled in the result handler, so we can return early here
   } else {
     return;
   }
 
+  syncQuickResumeTimeoutForSleepScreen(sleepScreenChanged, quickResumeTimeoutChanged);
   SETTINGS.saveToFile();
+  const auto valuePtr = setting.valuePtr;  // rebuildSettings() replaces `setting`
+  rebuildSettings();
+  applyUiSettingChange(valuePtr);
+  // Rows can appear/disappear with a change (e.g. the footnote-back toggle).
+  nav.selected = std::min(selectedSetting, static_cast<int>(settings.size()) - 1);
 }
 
-void SettingsActivity::buildSettingsItems() {
-  settingsItems.clear();
-  settingsItems.reserve(displaySettingsCount + readerSettingsCount + controlsSettingsCount + systemSettingsCount + 4);
-
-  settingsItems.push_back({SettingsItemType::Header, "Display", nullptr});
-  for (int i = 0; i < displaySettingsCount; i++) {
-    settingsItems.push_back({SettingsItemType::Setting, nullptr, &displaySettings[i]});
+void SettingsActivity::syncQuickResumeTimeoutForSleepScreen(bool sleepScreenChanged, bool quickResumeTimeoutChanged) {
+  if (quickResumeTimeoutChanged) {
+    preserveQuickResumeTimeoutOn =
+        SETTINGS.quickResumeSleepScreen == CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT;
+    quickResumeTimeoutAutoEnabled = false;
   }
-  settingsItems.push_back({SettingsItemType::Header, "Reader", nullptr});
-  for (int i = 0; i < readerSettingsCount; i++) {
-    settingsItems.push_back({SettingsItemType::Setting, nullptr, &readerSettings[i]});
-  }
-  settingsItems.push_back({SettingsItemType::Header, "Controls", nullptr});
-  for (int i = 0; i < controlsSettingsCount; i++) {
-    settingsItems.push_back({SettingsItemType::Setting, nullptr, &controlsSettings[i]});
-  }
-  settingsItems.push_back({SettingsItemType::Header, "System", nullptr});
-  for (int i = 0; i < systemSettingsCount; i++) {
-    settingsItems.push_back({SettingsItemType::Setting, nullptr, &systemSettings[i]});
-  }
-}
 
-int SettingsActivity::getPageItems() const {
-  const int screenHeight = renderer.getScreenHeight();
-  const int bottomBarHeight = 60;
-  const int availableHeight = screenHeight - SETTINGS_TOP_Y - bottomBarHeight;
-  int items = availableHeight / LINE_HEIGHT;
-  if (items < 1) {
-    items = 1;
-  }
-  return items;
-}
-
-int SettingsActivity::getTotalPages() const {
-  const int itemCount = static_cast<int>(settingsItems.size());
-  const int pageItems = getPageItems();
-  if (itemCount == 0) return 1;
-  return (itemCount + pageItems - 1) / pageItems;
-}
-
-int SettingsActivity::getCurrentPage() const {
-  const int pageItems = getPageItems();
-  return selectedItemIndex / pageItems + 1;
-}
-
-bool SettingsActivity::isSelectableIndex(const int index) const {
-  if (index < 0 || index >= static_cast<int>(settingsItems.size())) {
-    return false;
-  }
-  return settingsItems[index].type == SettingsItemType::Setting;
-}
-
-int SettingsActivity::getFirstSelectableIndex() const {
-  for (size_t i = 0; i < settingsItems.size(); i++) {
-    if (settingsItems[i].type == SettingsItemType::Setting) {
-      return static_cast<int>(i);
+  if (SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME) {
+    if (SETTINGS.quickResumeSleepScreen != CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT) {
+      SETTINGS.quickResumeSleepScreen = CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT;
+      quickResumeTimeoutAutoEnabled = !preserveQuickResumeTimeoutOn;
+    } else if (sleepScreenChanged && !preserveQuickResumeTimeoutOn) {
+      quickResumeTimeoutAutoEnabled = true;
     }
+    return;
   }
-  return 0;
-}
 
-int SettingsActivity::findNextSelectableIndex(const int startIndex, const int direction) const {
-  const int itemCount = static_cast<int>(settingsItems.size());
-  if (itemCount == 0) {
-    return startIndex;
-  }
-  int index = startIndex;
-  for (int i = 0; i < itemCount; i++) {
-    index = (index + direction + itemCount) % itemCount;
-    if (isSelectableIndex(index)) {
-      return index;
-    }
-  }
-  return startIndex;
-}
-
-void SettingsActivity::displayTaskLoop() {
-  while (true) {
-    if (updateRequired && !subActivity) {
-      updateRequired = false;
-      xSemaphoreTake(renderingMutex, portMAX_DELAY);
-      render();
-      xSemaphoreGive(renderingMutex);
-    }
-    vTaskDelay(10 / portTICK_PERIOD_MS);
+  if (sleepScreenChanged && quickResumeTimeoutAutoEnabled && !preserveQuickResumeTimeoutOn) {
+    SETTINGS.quickResumeSleepScreen = CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_NEVER;
+    quickResumeTimeoutAutoEnabled = false;
   }
 }
 
-void SettingsActivity::render() const {
-  const bool darkMode = SETTINGS.readerDarkMode;
-  renderer.clearScreen(darkMode ? 0x00 : 0xFF);
-
-  const auto pageWidth = renderer.getScreenWidth();
-  const auto pageHeight = renderer.getScreenHeight();
-
-  // Draw header
-  renderer.drawCenteredText(UI_12_FONT_ID, 15, "Settings", !darkMode, EpdFontFamily::BOLD);
-
-  const int pageItems = getPageItems();
-  const int totalItems = static_cast<int>(settingsItems.size());
-  const int pageStartIndex = (pageItems > 0) ? (selectedItemIndex / pageItems * pageItems) : 0;
-  const int renderEndIndex = std::min(totalItems, pageStartIndex + pageItems);
-
-  if (isSelectableIndex(selectedItemIndex) && selectedItemIndex >= pageStartIndex && selectedItemIndex < renderEndIndex) {
-    renderer.fillRect(0, SETTINGS_TOP_Y + (selectedItemIndex - pageStartIndex) * LINE_HEIGHT - 2,
-                      pageWidth - 1, LINE_HEIGHT, !darkMode);
+#if FREEINK_CAP_TOUCH
+void SettingsActivity::openButtonGestures(const ButtonGestureSettings& gestures) {
+  // Activities must outlive this call and are owned by the activity stack.
+  auto activity = makeUniqueNoThrow<HomeButtonSettingsActivity>(renderer, mappedInput, gestures);
+  if (!activity) {
+    LOG_ERR("SET", "OOM: Button gesture settings");
+    return;
   }
+  startActivityForResult(std::move(activity), [this](const ActivityResult&) { requestUpdate(); });
+}
+#endif
 
-  for (int i = pageStartIndex; i < renderEndIndex; i++) {
-    const int itemY = SETTINGS_TOP_Y + (i - pageStartIndex) * LINE_HEIGHT;
-    const auto& item = settingsItems[i];
-
-    if (item.type == SettingsItemType::Header) {
-      renderer.drawText(UI_10_FONT_ID, 20, itemY, item.header, !darkMode, EpdFontFamily::BOLD);
-      const int underlineY = itemY + renderer.getLineHeight(UI_10_FONT_ID) + 3;
-      renderer.drawLine(20, underlineY, pageWidth - 20, underlineY, !darkMode);
-      continue;
-    }
-
-    const bool isSelected = (i == selectedItemIndex);
-    const bool textColor = darkMode ? isSelected : !isSelected;
-    renderer.drawText(UI_10_FONT_ID, 20, itemY, item.setting->name, textColor);
-
-    std::string valueText;
-    if (item.setting->type == SettingType::TOGGLE && item.setting->valuePtr != nullptr) {
-      const bool value = SETTINGS.*(item.setting->valuePtr);
-      valueText = value ? "ON" : "OFF";
-    } else if (item.setting->type == SettingType::ENUM && item.setting->valuePtr != nullptr) {
-      const uint8_t value = SETTINGS.*(item.setting->valuePtr);
-      valueText = item.setting->enumValues[value];
-    } else if (item.setting->type == SettingType::VALUE && item.setting->valuePtr != nullptr) {
-      valueText = std::to_string(SETTINGS.*(item.setting->valuePtr));
-    } else if (item.setting->type == SettingType::ACTION && strcmp(item.setting->name, "Next Wallpaper") == 0) {
-      std::vector<std::string> files;
-      if (listCustomWallpapers(files)) {
-        size_t selectedIndex = APP_STATE.lastSleepImage;
-        if (selectedIndex >= files.size()) {
-          selectedIndex = 0;
+void SettingsActivity::openSleepTimeoutPicker() {
+  startActivityForResult(
+      std::make_unique<IntervalSelectionActivity>(
+          renderer, mappedInput, "SleepTimeoutInterval", StrId::STR_TIME_TO_SLEEP, SETTINGS.sleepTimeoutMinutes,
+          CrossPointSettings::MIN_SLEEP_TIMEOUT_MINUTES, CrossPointSettings::MAX_SLEEP_TIMEOUT_MINUTES, 1, 5,
+          StrId::STR_SLEEP_TIMER_VALUE_FORMAT, false, StrId::STR_SLEEP_NEVER),
+      [this](const ActivityResult& result) {
+        if (!result.isCancelled) {
+          SETTINGS.sleepTimeoutMinutes = static_cast<uint8_t>(std::get<IntervalResult>(result.data).value);
+          SETTINGS.saveToFile();
         }
-        valueText = files[selectedIndex];
-        if (valueText.size() > 4 && valueText.substr(valueText.size() - 4) == ".bmp") {
-          valueText = valueText.substr(0, valueText.size() - 4);
-        }
+        requestUpdate();
+      });
+}
+
+std::string SettingsActivity::settingValueText(const SettingInfo& setting) {
+  if (setting.action == SettingAction::UiFont) {
+    const char* name = sdFontSystem.activeUiFontName();
+    return name[0] == '\0' ? tr(STR_DEFAULT_VALUE) : name;
+  }
+  if (setting.action == SettingAction::NextWallpaper) {
+    std::string name = wallpapers::selected();
+    const size_t extension = name.rfind('.');
+    if (extension != std::string::npos) name.resize(extension);
+    return name.empty() ? tr(STR_NONE_OPT) : name;
+  }
+  if (setting.action == SettingAction::Plugins) return SETTINGS.pluginsEnabled ? tr(STR_ENABLED) : tr(STR_DISABLED);
+#if CROSSPOINT_DESSEN_APPS
+  if (setting.action == SettingAction::HomeApp) {
+    const std::string p = SETTINGS.customHomeApp;
+    if (p.empty()) return "Default";
+    const size_t slash = p.find_last_of('/');  // ".../plugins/<name>/app.bin" -> <name>
+    const size_t prev = slash == std::string::npos ? std::string::npos : p.find_last_of('/', slash - 1);
+    return (slash != std::string::npos && prev != std::string::npos) ? p.substr(prev + 1, slash - prev - 1) : "Custom";
+  }
+#endif
+  if (setting.type == SettingType::ENUM && setting.valuePtr != nullptr) {
+    // Guard like the valueGetter branch below: a corrupt/migrated settings
+    // byte must not index past the enum table.
+    const uint8_t value = SETTINGS.*(setting.valuePtr);
+    const auto enumLabels = setting.enumLabels();
+    if (value >= enumLabels.size()) return "";
+    return I18N.get(enumLabels[value]);
+  }
+  if (setting.type == SettingType::ENUM && setting.valueGetter) {
+    const uint8_t value = setting.valueGetter();
+    if (!setting.enumStringValues.empty() && value < setting.enumStringValues.size()) {
+      return setting.enumStringValues[value];
+    }
+    const auto enumLabels = setting.enumLabels();
+    if (value < enumLabels.size()) {
+      return I18N.get(enumLabels[value]);
+    }
+    return "";
+  }
+  if (setting.type == SettingType::VALUE && setting.valuePtr != nullptr) {
+    if (setting.nameId == StrId::STR_TIME_TO_SLEEP) {
+      if (SETTINGS.sleepTimeoutMinutes >= CrossPointSettings::SLEEP_TIMEOUT_NEVER_MINUTES) {
+        return tr(STR_SLEEP_NEVER);
       }
+      char valueBuffer[32];
+      snprintf(valueBuffer, sizeof(valueBuffer), tr(STR_SLEEP_TIMER_VALUE_FORMAT),
+               static_cast<unsigned int>(SETTINGS.*(setting.valuePtr)));
+      return valueBuffer;
     }
-    if (!valueText.empty()) {
-      const auto width = renderer.getTextWidth(UI_10_FONT_ID, valueText.c_str());
-      renderer.drawText(UI_10_FONT_ID, pageWidth - 20 - width, itemY, valueText.c_str(), textColor);
+    return std::to_string(SETTINGS.*(setting.valuePtr));
+  }
+  return "";
+}
+
+void SettingsActivity::buildScreen(UiScreen& screen) {
+  screen.setContentMarginFromScreen(fullWidthContentMargin());
+
+  // rowItems_ (label/actionValue) was built by rebuildRowItems(); only the
+  // live value text needs refreshing here, by assigning into the existing
+  // rowValues_ strings (no vector growth).
+  for (size_t i = 0; i < settings.size(); i++) {
+    const auto& setting = settings[i];
+    const auto labels = setting.enumLabels();
+    const bool checkbox = setting.type == SettingType::TOGGLE ||
+                          (setting.type == SettingType::ENUM && setting.enumStringValues.empty() &&
+                           labels.size() == 2 && labels[0] == StrId::STR_STATE_OFF && labels[1] == StrId::STR_STATE_ON);
+    if (checkbox && (setting.valuePtr || setting.valueGetter)) {
+      const bool checked = setting.valuePtr ? SETTINGS.*(setting.valuePtr) != 0 : setting.valueGetter() != 0;
+      if (UITheme::isInkpot()) {
+        rowValues_[i] = checked ? tr(STR_STATE_ON) : tr(STR_STATE_OFF);
+        rowItems_[i].value = rowValues_[i].c_str();
+      } else {
+        rowValues_[i].clear();
+        GUI.setCheckboxRow(rowItems_[i], checked);
+      }
+    } else {
+      rowValues_[i] = settingValueText(setting);
+      rowItems_[i].value = rowValues_[i].empty() ? nullptr : rowValues_[i].c_str();
     }
   }
 
-  // Draw help text
-  const auto labels = mappedInput.mapLabels("« Back", "Toggle", "Up", "Down");
-  renderer.drawButtonHints(UI_10_FONT_ID, labels.btn1, labels.btn2, labels.btn3, labels.btn4, !darkMode);
+  fui::ListProps props = makeListProps();
+  props.items = rowItems_.data();
+  props.count = static_cast<uint16_t>(rowItems_.size());
+  props.action = ACTION_ROW;
+  props.valueInset = 8;  // air between the value and the row edge
+  // Touch uses the standard list sizing, as in Bluetooth; buttons keep compact labels.
+  // maxLines also marks smallText as explicit so the list does not replace it with bodyText.
+  props.labelText = mappedInput.hasTouch() ? screen.theme().bodyText : screen.theme().smallText;
+  props.labelText.maxLines = 2;
+  if (UITheme::isInkpot()) props.valueInset = 0;
+  if (isSingleList()) {
+    props.headerText = screen.theme().smallText;
+    props.headerText.bold = true;
+  }
+  syncListViewport(screen, props);
+  screen.list(props);
+}
 
-  // Avoid flashy refreshes on UI pages: use FAST by default.
-  // Allow an explicit one-shot slower refresh for cleanup (e.g., after a theme toggle).
-  const HalDisplay::RefreshMode refreshMode = (darkMode && cleanRefreshNext) ? HalDisplay::HALF_REFRESH
-                                                                            : HalDisplay::FAST_REFRESH;
-  renderer.displayBuffer(refreshMode);
-  cleanRefreshNext = false;
+void SettingsActivity::drawFooter() {
+  const int selected = nav.selected;
+  const bool picker =
+      selected >= 0 && selected < static_cast<int>(settings.size()) &&
+      (settings[selected].type == SettingType::ACTION || settings[selected].nameId == StrId::STR_TIME_TO_SLEEP);
+  const auto labels =
+      mappedInput.mapLabels(tr(STR_BACK), picker ? tr(STR_SELECT) : tr(STR_TOGGLE), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
+  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+}
+
+void SettingsActivity::render(RenderLock&& lock) {
+  if (std::exchange(redrawPopupBackground, false) && optionPopup.isActive()) {
+    renderer.clearScreen();
+    drawChrome();
+    renderUi();
+  }
+  if (optionPopup.processRender(renderer, mappedInput)) return;
+  UiListActivity::render(std::move(lock));
 }

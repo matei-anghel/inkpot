@@ -1,191 +1,180 @@
 #include "Txt.h"
 
+#include <Epub/BookMetadataCache.h>
 #include <FsHelpers.h>
-#include <JpegToBmpConverter.h>
+#include <HalStorage.h>
+#include <Logging.h>
+#include <Memory.h>
+#include <PathIndexEntry.h>  // used by BookMetadataCache.h; PlatformIO adds only directly included libraries
+#include <Serialization.h>
+#include <Utf8.h>
 
-Txt::Txt(std::string path, std::string cacheBasePath)
-    : filepath(std::move(path)), cacheBasePath(std::move(cacheBasePath)) {
-  // Generate cache path from file path hash
-  const size_t hash = std::hash<std::string>{}(filepath);
-  cachePath = this->cacheBasePath + "/txt_" + std::to_string(hash);
+#include <cstring>
+
+#include "TxtToHtml.h"
+
+bool Txt::isTxtOrMd(std::string_view path) {
+  return FsHelpers::hasTxtExtension(path) || FsHelpers::hasMarkdownExtension(path);
 }
 
-bool Txt::load() {
-  if (loaded) {
-    return true;
-  }
+std::string Txt::findCompanionCoverImage(const std::string& filepath) {
+  std::string folder = FsHelpers::extractFolderPath(filepath);
 
-  if (!SdMan.exists(filepath.c_str())) {
-    Serial.printf("[%lu] [TXT] File does not exist: %s\n", millis(), filepath.c_str());
-    return false;
-  }
-
-  FsFile file;
-  if (!SdMan.openFileForRead("TXT", filepath, file)) {
-    Serial.printf("[%lu] [TXT] Failed to open file: %s\n", millis(), filepath.c_str());
-    return false;
-  }
-
-  fileSize = file.size();
-  file.close();
-
-  loaded = true;
-  Serial.printf("[%lu] [TXT] Loaded TXT file: %s (%zu bytes)\n", millis(), filepath.c_str(), fileSize);
-  return true;
-}
-
-std::string Txt::getTitle() const {
-  // Extract filename without path and extension
-  size_t lastSlash = filepath.find_last_of('/');
-  std::string filename = (lastSlash != std::string::npos) ? filepath.substr(lastSlash + 1) : filepath;
-
-  // Remove .txt extension
-  if (filename.length() >= 4 && filename.substr(filename.length() - 4) == ".txt") {
-    filename = filename.substr(0, filename.length() - 4);
-  }
-
-  return filename;
-}
-
-void Txt::setupCacheDir() const {
-  if (!SdMan.exists(cacheBasePath.c_str())) {
-    SdMan.mkdir(cacheBasePath.c_str());
-  }
-  if (!SdMan.exists(cachePath.c_str())) {
-    SdMan.mkdir(cachePath.c_str());
-  }
-}
-
-std::string Txt::findCoverImage() const {
-  // Get the folder containing the txt file
-  size_t lastSlash = filepath.find_last_of('/');
-  std::string folder = (lastSlash != std::string::npos) ? filepath.substr(0, lastSlash) : "";
-  if (folder.empty()) {
-    folder = "/";
-  }
-
-  // Get the base filename without extension (e.g., "mybook" from "/books/mybook.txt")
-  std::string baseName = getTitle();
-
-  // Image extensions to try
+  std::string baseName = FsHelpers::getFileNameWithoutExtension(filepath);
   const char* extensions[] = {".bmp", ".jpg", ".jpeg", ".png", ".BMP", ".JPG", ".JPEG", ".PNG"};
 
-  // First priority: look for image with same name as txt file (e.g., mybook.jpg)
   for (const auto& ext : extensions) {
     std::string coverPath = folder + "/" + baseName + ext;
-    if (SdMan.exists(coverPath.c_str())) {
-      Serial.printf("[%lu] [TXT] Found matching cover image: %s\n", millis(), coverPath.c_str());
-      return coverPath;
-    }
+    if (Storage.exists(coverPath.c_str())) return coverPath;
   }
 
-  // Fallback: look for cover image files
   const char* coverNames[] = {"cover", "Cover", "COVER"};
   for (const auto& name : coverNames) {
     for (const auto& ext : extensions) {
       std::string coverPath = folder + "/" + std::string(name) + ext;
-      if (SdMan.exists(coverPath.c_str())) {
-        Serial.printf("[%lu] [TXT] Found fallback cover image: %s\n", millis(), coverPath.c_str());
-        return coverPath;
-      }
+      if (Storage.exists(coverPath.c_str())) return coverPath;
     }
   }
 
   return "";
 }
 
-std::string Txt::getCoverBmpPath() const { return cachePath + "/cover.bmp"; }
-
-bool Txt::generateCoverBmp() const {
-  // Already generated, return true
-  if (SdMan.exists(getCoverBmpPath().c_str())) {
-    return true;
-  }
-
-  std::string coverImagePath = findCoverImage();
-  if (coverImagePath.empty()) {
-    Serial.printf("[%lu] [TXT] No cover image found for TXT file\n", millis());
+bool Txt::streamTxtToHtml(const std::string& filepath, Print& out) {
+  const uint32_t t0 = millis();
+  HalFile src;
+  if (!Storage.openFileForRead("TXT", filepath, src)) {
+    LOG_ERR("TXT", "Failed to open TXT/MD for streaming: %s", filepath.c_str());
     return false;
   }
 
-  // Setup cache directory
-  setupCacheDir();
+  const size_t srcSize = src.size();
+  LOG_DBG("TXT", "Converting TXT/MD to HTML: %s (%zu bytes)", filepath.c_str(), srcSize);
 
-  // Get file extension
-  const size_t len = coverImagePath.length();
-  const bool isJpg =
-      (len >= 4 && (coverImagePath.substr(len - 4) == ".jpg" || coverImagePath.substr(len - 4) == ".JPG")) ||
-      (len >= 5 && (coverImagePath.substr(len - 5) == ".jpeg" || coverImagePath.substr(len - 5) == ".JPEG"));
-  const bool isBmp = len >= 4 && (coverImagePath.substr(len - 4) == ".bmp" || coverImagePath.substr(len - 4) == ".BMP");
+  const bool ok = TxtToHtml::stream(
+      filepath, &src, [](void* ctx, uint8_t* buf, size_t size) { return static_cast<HalFile*>(ctx)->read(buf, size); },
+      out);
 
-  if (isBmp) {
-    // Copy BMP file to cache
-    Serial.printf("[%lu] [TXT] Copying BMP cover image to cache\n", millis());
-    FsFile src, dst;
-    if (!SdMan.openFileForRead("TXT", coverImagePath, src)) {
-      return false;
-    }
-    if (!SdMan.openFileForWrite("TXT", getCoverBmpPath(), dst)) {
-      src.close();
-      return false;
-    }
-    uint8_t buffer[1024];
-    while (src.available()) {
-      size_t bytesRead = src.read(buffer, sizeof(buffer));
-      dst.write(buffer, bytesRead);
-    }
-    src.close();
-    dst.close();
-    Serial.printf("[%lu] [TXT] Copied BMP cover to cache\n", millis());
-    return true;
-  }
-
-  if (isJpg) {
-    // Convert JPG/JPEG to BMP (same approach as Epub)
-    Serial.printf("[%lu] [TXT] Generating BMP from JPG cover image\n", millis());
-    FsFile coverJpg, coverBmp;
-    if (!SdMan.openFileForRead("TXT", coverImagePath, coverJpg)) {
-      return false;
-    }
-    if (!SdMan.openFileForWrite("TXT", getCoverBmpPath(), coverBmp)) {
-      coverJpg.close();
-      return false;
-    }
-    const bool success = JpegToBmpConverter::jpegFileToBmpStream(coverJpg, coverBmp);
-    coverJpg.close();
-    coverBmp.close();
-
-    if (!success) {
-      Serial.printf("[%lu] [TXT] Failed to generate BMP from JPG cover image\n", millis());
-      SdMan.remove(getCoverBmpPath().c_str());
-    } else {
-      Serial.printf("[%lu] [TXT] Generated BMP from JPG cover image\n", millis());
-    }
-    return success;
-  }
-
-  // PNG files are not supported (would need a PNG decoder)
-  Serial.printf("[%lu] [TXT] Cover image format not supported (only BMP/JPG/JPEG)\n", millis());
-  return false;
+  LOG_DBG("TXT", "Converted TXT/MD to HTML in %lu ms (%zu bytes in)", millis() - t0, srcSize);
+  return ok;
 }
 
-bool Txt::readContent(uint8_t* buffer, size_t offset, size_t length) const {
-  if (!loaded) {
+void Txt::invalidateCache(const std::string& cachePath) {
+  Storage.removeDir((cachePath + "/html").c_str());
+  Storage.removeDir((cachePath + "/sections").c_str());
+}
+
+bool Txt::validateCache(const std::string& filepath, const std::string& cachePath, size_t cachedSize) {
+  bool valid = true;
+
+  // 1. If html/0.html exists, check its embedded version comment
+  const std::string htmlPath = cachePath + "/html/0.html";
+  if (Storage.exists(htmlPath.c_str())) {
+    HalFile htmlFile;
+    if (Storage.openFileForRead("TXT", htmlPath, htmlFile)) {
+      char header[80] = {0};
+      const int bytesRead = htmlFile.read(header, sizeof(header) - 1);
+      if (bytesRead > 0) {
+        header[bytesRead] = '\0';
+        if (strstr(header, TxtToHtml::cacheVersionTag(filepath)) == nullptr) {
+          LOG_DBG("TXT", "HTML cache version mismatch or missing, invalidating: %s", htmlPath.c_str());
+          valid = false;
+        }
+      } else {
+        valid = false;
+      }
+    } else {
+      valid = false;
+    }
+  }
+
+  // 2. Check if source file size changed
+  if (valid && cachedSize > 0) {
+    HalFile rawFile;
+    if (Storage.openFileForRead("TXT", filepath, rawFile)) {
+      if (rawFile.size() != cachedSize) {
+        LOG_DBG("TXT", "File size changed (%u vs cached %u), invalidating cache", static_cast<uint32_t>(rawFile.size()),
+                static_cast<uint32_t>(cachedSize));
+        valid = false;
+      }
+    } else {
+      valid = false;
+    }
+  }
+
+  if (!valid) {
+    LOG_DBG("TXT", "Cache invalid for %s, wiping html and sections", filepath.c_str());
+    invalidateCache(cachePath);
+  }
+
+  return valid;
+}
+
+bool Txt::buildTxtCache(const std::string& filepath, const std::string& cachePath,
+                        std::unique_ptr<BookMetadataCache>& bookMetadataCache) {
+  LOG_DBG("TXT", "Building metadata cache for TXT: %s", filepath.c_str());
+
+  if (!Storage.exists(cachePath.c_str())) {
+    Storage.mkdir(cachePath.c_str());
+  } else {
+    invalidateCache(cachePath);
+  }
+
+  if (!bookMetadataCache->beginWrite()) {
+    LOG_ERR("TXT", "Could not begin writing cache");
     return false;
   }
 
-  FsFile file;
-  if (!SdMan.openFileForRead("TXT", filepath, file)) {
+  if (!bookMetadataCache->beginContentOpfPass()) {
+    LOG_ERR("TXT", "Could not begin writing content.opf pass");
     return false;
   }
 
-  if (!file.seek(offset)) {
-    file.close();
+  bookMetadataCache->createSpineEntry("content.html");
+
+  if (!bookMetadataCache->endContentOpfPass()) {
+    LOG_ERR("TXT", "Could not end writing content.opf pass");
     return false;
   }
 
-  size_t bytesRead = file.read(buffer, length);
-  file.close();
+  if (!bookMetadataCache->beginTocPass()) {
+    LOG_ERR("TXT", "Could not begin writing toc pass");
+    return false;
+  }
 
-  return bytesRead > 0;
+  std::string title = FsHelpers::getFileNameWithoutExtension(filepath);
+  bookMetadataCache->createTocEntry(title, "content.html", "", 0);
+
+  if (!bookMetadataCache->endTocPass()) {
+    LOG_ERR("TXT", "Could not end writing toc pass");
+    return false;
+  }
+
+  if (!bookMetadataCache->endWrite()) {
+    LOG_ERR("TXT", "Could not end writing cache");
+    return false;
+  }
+
+  BookMetadataCache::BookMetadata bookMetadata;
+  bookMetadata.title = utf8ComposeNfc(title);
+  bookMetadata.language = "en";
+
+  std::string companionCover = findCompanionCoverImage(filepath);
+  if (!companionCover.empty()) {
+    bookMetadata.coverItemHref = companionCover;
+  }
+
+  if (!bookMetadataCache->buildBookBin(filepath, bookMetadata)) {
+    LOG_ERR("TXT", "Could not build book.bin for TXT");
+    return false;
+  }
+
+  bookMetadataCache->cleanupTmpFiles();
+
+  bookMetadataCache = makeUniqueNoThrow<BookMetadataCache>(cachePath);
+  if (!bookMetadataCache || !bookMetadataCache->load()) {
+    LOG_ERR("TXT", "Failed to reload cache after build");
+    return false;
+  }
+
+  return true;
 }

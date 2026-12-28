@@ -1,153 +1,210 @@
 #include "WifiCredentialStore.h"
 
-#include <HardwareSerial.h>
-#include <SDCardManager.h>
-#include <Serialization.h>
+#include <CredentialIntegrity.h>
+#include <Logging.h>
+#include <ObfuscationUtils.h>
 
-// Initialize the static instance
-WifiCredentialStore WifiCredentialStore::instance;
+#include <algorithm>
 
-namespace {
-// File format version
-constexpr uint8_t WIFI_FILE_VERSION = 1;
+void WifiCredentialStore::toJson(JsonDocument& doc) const {
+  std::lock_guard<std::mutex> lock(credentialMutex);
+  doc["lastConnectedSsid"] = lastConnectedSsid;
 
-// WiFi credentials file path
-constexpr char WIFI_FILE[] = "/.crosspoint/wifi.bin";
-
-// Obfuscation key - "CrossPoint" in ASCII
-// This is NOT cryptographic security, just prevents casual file reading
-constexpr uint8_t OBFUSCATION_KEY[] = {0x43, 0x72, 0x6F, 0x73, 0x73, 0x50, 0x6F, 0x69, 0x6E, 0x74};
-constexpr size_t KEY_LENGTH = sizeof(OBFUSCATION_KEY);
-}  // namespace
-
-void WifiCredentialStore::obfuscate(std::string& data) const {
-  Serial.printf("[%lu] [WCS] Obfuscating/deobfuscating %zu bytes\n", millis(), data.size());
-  for (size_t i = 0; i < data.size(); i++) {
-    data[i] ^= OBFUSCATION_KEY[i % KEY_LENGTH];
-  }
-}
-
-bool WifiCredentialStore::saveToFile() const {
-  // Make sure the directory exists
-  SdMan.mkdir("/.crosspoint");
-
-  FsFile file;
-  if (!SdMan.openFileForWrite("WCS", WIFI_FILE, file)) {
-    return false;
-  }
-
-  // Write header
-  serialization::writePod(file, WIFI_FILE_VERSION);
-  serialization::writePod(file, static_cast<uint8_t>(credentials.size()));
-
-  // Write each credential
+  JsonArray arr = doc["credentials"].to<JsonArray>();
   for (const auto& cred : credentials) {
-    // Write SSID (plaintext - not sensitive)
-    serialization::writeString(file, cred.ssid);
-    Serial.printf("[%lu] [WCS] Saving SSID: %s, password length: %zu\n", millis(), cred.ssid.c_str(),
-                  cred.password.size());
-
-    // Write password (obfuscated)
-    std::string obfuscatedPwd = cred.password;
-    obfuscate(obfuscatedPwd);
-    serialization::writeString(file, obfuscatedPwd);
+    JsonObject obj = arr.add<JsonObject>();
+    obj["ssid"] = cred.ssid;
+    obj["password_obf"] = obfuscation::obfuscateToBase64(cred.password);
+    // XOR and base64 must round-trip to exactly this many bytes. Keeping the
+    // original length lets the loader reject a decodable-but-corrupted value
+    // instead of silently trying a different password.
+    obj["password_len"] = cred.password.size();
+    obj["password_crc32"] = credential_integrity::crc32(cred.password);
   }
-
-  file.close();
-  Serial.printf("[%lu] [WCS] Saved %zu WiFi credentials to file\n", millis(), credentials.size());
-  return true;
 }
 
-bool WifiCredentialStore::loadFromFile() {
-  FsFile file;
-  if (!SdMan.openFileForRead("WCS", WIFI_FILE, file)) {
-    return false;
-  }
+bool WifiCredentialStore::fromJson(JsonVariantConst doc) {
+  std::lock_guard<std::mutex> lock(credentialMutex);
+  lastConnectedSsid = doc["lastConnectedSsid"] | "";
 
-  // Read and verify version
-  uint8_t version;
-  serialization::readPod(file, version);
-  if (version != WIFI_FILE_VERSION) {
-    Serial.printf("[%lu] [WCS] Unknown file version: %u\n", millis(), version);
-    file.close();
-    return false;
-  }
-
-  // Read credential count
-  uint8_t count;
-  serialization::readPod(file, count);
-
-  // Read credentials
+  // Tolerate a missing/invalid 'credentials' key (treat as empty list); only
+  // a JSON parse error is fatal. A null JsonArray iterates zero times.
   credentials.clear();
-  for (uint8_t i = 0; i < count && i < MAX_NETWORKS; i++) {
+  JsonArrayConst arr = doc["credentials"].as<JsonArrayConst>();
+  credentials.reserve(std::min(arr.size(), MAX_NETWORKS));
+  bool needsResave = false;
+
+  for (JsonObjectConst obj : arr) {
+    if (credentials.size() >= MAX_NETWORKS) break;
     WifiCredential cred;
+    cred.ssid = obj["ssid"] | "";
 
-    // Read SSID
-    serialization::readString(file, cred.ssid);
+    const JsonVariantConst passwordLength = obj["password_len"];
+    const bool hasPasswordLength = !passwordLength.isNull();
+    size_t expectedLength = 0;
+    if (hasPasswordLength) {
+      if (!passwordLength.is<size_t>()) {
+        LOG_ERR("WCS", "Discarding corrupted password for %s (invalid length)", cred.ssid.c_str());
+        needsResave = true;
+        continue;
+      }
+      expectedLength = passwordLength.as<size_t>();
+      if (expectedLength > MAX_PASSWORD_LENGTH) {
+        LOG_ERR("WCS", "Discarding oversized password for %s (%zu bytes)", cred.ssid.c_str(), expectedLength);
+        needsResave = true;
+        continue;
+      }
+    }
 
-    // Read and deobfuscate password
-    serialization::readString(file, cred.password);
-    Serial.printf("[%lu] [WCS] Loaded SSID: %s, obfuscated password length: %zu\n", millis(), cred.ssid.c_str(),
-                  cred.password.size());
-    obfuscate(cred.password);  // XOR is symmetric, so same function deobfuscates
-    Serial.printf("[%lu] [WCS] After deobfuscation, password length: %zu\n", millis(), cred.password.size());
+    bool passwordValid = false;
+    cred.password = extractPassword(obj, needsResave, MAX_PASSWORD_LENGTH, passwordValid);
+    if (!passwordValid) {
+      LOG_ERR("WCS", "Discarding oversized password for %s", cred.ssid.c_str());
+      needsResave = true;
+      continue;
+    }
 
+    bool integrityValid = true;
+    if (hasPasswordLength) {
+      if (cred.password.size() != expectedLength) {
+        LOG_ERR("WCS", "Discarding corrupted password for %s (expected %zu bytes, decoded %zu)", cred.ssid.c_str(),
+                expectedLength, cred.password.size());
+        integrityValid = false;
+      }
+    } else {
+      // Upgrade existing JSON after it has loaded successfully.
+      needsResave = true;
+    }
+
+    const JsonVariantConst checksum = obj["password_crc32"];
+    if (checksum.is<uint32_t>()) {
+      const uint32_t expectedCrc32 = checksum.as<uint32_t>();
+      if (credential_integrity::crc32(cred.password) != expectedCrc32) {
+        LOG_ERR("WCS", "Discarding corrupted password for %s (checksum mismatch)", cred.ssid.c_str());
+        integrityValid = false;
+      }
+    } else if (checksum.isNull()) {
+      // password_crc32 was added after password_len; accept and upgrade files
+      // written by older firmware.
+      needsResave = true;
+    } else {
+      LOG_ERR("WCS", "Discarding corrupted password for %s (invalid checksum)", cred.ssid.c_str());
+      integrityValid = false;
+    }
+
+    if (!integrityValid) {
+      needsResave = true;
+      continue;
+    }
     credentials.push_back(cred);
   }
 
-  file.close();
-  Serial.printf("[%lu] [WCS] Loaded %zu WiFi credentials from file\n", millis(), credentials.size());
+  LOG_DBG("WCS", "Loaded %zu WiFi credentials from file", credentials.size());
+
+  if (needsResave) {
+    LOG_DBG("WCS", "Resaving JSON with obfuscated passwords");
+    requestResave();
+  }
+
   return true;
 }
 
 bool WifiCredentialStore::addCredential(const std::string& ssid, const std::string& password) {
-  // Check if this SSID already exists and update it
-  const auto cred = find_if(credentials.begin(), credentials.end(),
-                            [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
-  if (cred != credentials.end()) {
-    cred->password = password;
-    Serial.printf("[%lu] [WCS] Updated credentials for: %s\n", millis(), ssid.c_str());
-    return saveToFile();
-  }
+  {
+    std::lock_guard<std::mutex> lock(credentialMutex);
 
-  // Check if we've reached the limit
-  if (credentials.size() >= MAX_NETWORKS) {
-    Serial.printf("[%lu] [WCS] Cannot add more networks, limit of %zu reached\n", millis(), MAX_NETWORKS);
-    return false;
-  }
+    // Check if this SSID already exists and update it
+    const auto cred = find_if(credentials.begin(), credentials.end(),
+                              [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
+    if (cred != credentials.end()) {
+      cred->password = password;
+      LOG_DBG("WCS", "Updated credentials for: %s", ssid.c_str());
+    } else {
+      // Check if we've reached the limit
+      if (credentials.size() >= MAX_NETWORKS) {
+        LOG_DBG("WCS", "Cannot add more networks, limit of %zu reached", MAX_NETWORKS);
+        return false;
+      }
 
-  // Add new credential
-  credentials.push_back({ssid, password});
-  Serial.printf("[%lu] [WCS] Added credentials for: %s\n", millis(), ssid.c_str());
+      // Add new credential
+      credentials.push_back({ssid, password});
+      LOG_DBG("WCS", "Added credentials for: %s", ssid.c_str());
+    }
+  }
   return saveToFile();
 }
 
 bool WifiCredentialStore::removeCredential(const std::string& ssid) {
-  const auto cred = find_if(credentials.begin(), credentials.end(),
-                            [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
-  if (cred != credentials.end()) {
+  {
+    std::lock_guard<std::mutex> lock(credentialMutex);
+    const auto cred = find_if(credentials.begin(), credentials.end(),
+                              [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
+    if (cred == credentials.end()) {
+      return false;  // Not found
+    }
     credentials.erase(cred);
-    Serial.printf("[%lu] [WCS] Removed credentials for: %s\n", millis(), ssid.c_str());
-    return saveToFile();
+    LOG_DBG("WCS", "Removed credentials for: %s", ssid.c_str());
+    if (ssid == lastConnectedSsid) lastConnectedSsid.clear();
   }
-  return false;  // Not found
+  return saveToFile();
 }
 
-const WifiCredential* WifiCredentialStore::findCredential(const std::string& ssid) const {
+std::optional<WifiCredential> WifiCredentialStore::findCredential(const std::string& ssid) const {
+  std::lock_guard<std::mutex> lock(credentialMutex);
+
   const auto cred = find_if(credentials.begin(), credentials.end(),
                             [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
 
   if (cred != credentials.end()) {
-    return &*cred;
+    return *cred;
   }
 
-  return nullptr;
+  return std::nullopt;
 }
 
-bool WifiCredentialStore::hasSavedCredential(const std::string& ssid) const { return findCredential(ssid) != nullptr; }
+std::optional<WifiCredential> WifiCredentialStore::getCredentialAt(const size_t index) const {
+  std::lock_guard<std::mutex> lock(credentialMutex);
+  if (index >= credentials.size()) return std::nullopt;
+  return credentials[index];
+}
 
-void WifiCredentialStore::clearAll() {
-  credentials.clear();
+std::optional<std::string> WifiCredentialStore::getSsidAt(const size_t index) const {
+  std::lock_guard<std::mutex> lock(credentialMutex);
+  if (index >= credentials.size()) return std::nullopt;
+  return credentials[index].ssid;
+}
+
+size_t WifiCredentialStore::getCredentialCount() const {
+  std::lock_guard<std::mutex> lock(credentialMutex);
+  return credentials.size();
+}
+
+std::vector<WifiCredentialSummary> WifiCredentialStore::getCredentialSummaries() const {
+  std::lock_guard<std::mutex> lock(credentialMutex);
+  std::vector<WifiCredentialSummary> summaries;
+  summaries.reserve(credentials.size());
+  for (const auto& credential : credentials) {
+    summaries.push_back({credential.ssid, !credential.password.empty(), credential.ssid == lastConnectedSsid});
+  }
+  return summaries;
+}
+
+bool WifiCredentialStore::hasSavedCredential(const std::string& ssid) const {
+  std::lock_guard<std::mutex> lock(credentialMutex);
+  return find_if(credentials.begin(), credentials.end(),
+                 [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; }) != credentials.end();
+}
+
+void WifiCredentialStore::setLastConnectedSsid(const std::string& ssid) {
+  {
+    std::lock_guard<std::mutex> lock(credentialMutex);
+    if (lastConnectedSsid == ssid) return;
+    lastConnectedSsid = ssid;
+  }
   saveToFile();
-  Serial.printf("[%lu] [WCS] Cleared all WiFi credentials\n", millis());
+}
+
+std::string WifiCredentialStore::getLastConnectedSsid() const {
+  std::lock_guard<std::mutex> lock(credentialMutex);
+  return lastConnectedSsid;
 }

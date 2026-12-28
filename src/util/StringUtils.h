@@ -1,28 +1,43 @@
 #pragma once
 
-#include <WString.h>
-
+#include <cctype>
 #include <string>
 
 namespace StringUtils {
 
 /**
- * Sanitize a string for use as a filename.
- * Replaces invalid characters with underscores, trims spaces/dots,
- * and limits length to maxLength characters.
+ * Case-insensitive ASCII strcmp. Returns <0, 0, or >0 like strcmp, comparing
+ * each byte by its lowercased value.
+ *
+ * Used wherever data is sorted case-insensitively: StarDict indexes (including
+ * wiktionary-derived dictionaries) and the on-disk dictionary folder list.
+ * Plain strcmp would land a binary search on the wrong page for any word whose
+ * alphabetic neighbourhood contains mixed-case boundaries.
+ *
+ * Inline (header) because Dictionary's binary search calls it per comparison
+ * step; a cross-TU call here would defeat inlining on a hot path.
  */
-std::string sanitizeFilename(const std::string& name, size_t maxLength = 100);
+inline int asciiCaseCmp(const char* a, const char* b) {
+  while (*a && *b) {
+    int diff = std::tolower(static_cast<unsigned char>(*a)) - std::tolower(static_cast<unsigned char>(*b));
+    if (diff != 0) return diff;
+    ++a;
+    ++b;
+  }
+  return std::tolower(static_cast<unsigned char>(*a)) - std::tolower(static_cast<unsigned char>(*b));
+}
 
 /**
- * Check if the given filename ends with the specified extension (case-insensitive).
+ * Sanitize a string for use as a filename.
+ * Replaces invalid characters with underscores, trims spaces/dots,
+ * and limits length to maxBytes bytes.
  */
-bool checkFileExtension(const std::string& fileName, const char* extension);
-bool checkFileExtension(const String& fileName, const char* extension);
+std::string sanitizeFilename(const std::string& name, size_t maxBytes = 100);
 
-// UTF-8 safe string truncation - removes one character from the end
-// Returns the new size after removing one UTF-8 character
-size_t utf8RemoveLastChar(std::string& str);
+/**
+ * Sanitize a complete filename while keeping a conventional extension inside
+ * the byte limit. The stem is shortened on a UTF-8 codepoint boundary.
+ */
+std::string sanitizeFilenamePreservingExtension(const std::string& name, size_t maxBytes = 100);
 
-// Truncate string by removing N UTF-8 characters from the end
-void utf8TruncateChars(std::string& str, size_t numChars);
 }  // namespace StringUtils

@@ -1,222 +1,150 @@
 #include "EpubReaderChapterSelectionActivity.h"
 
+#include <FontCacheManager.h>
 #include <GfxRenderer.h>
+#include <I18n.h>
 
-#include "CrossPointSettings.h"
-#include "KOReaderCredentialStore.h"
-#include "KOReaderSyncActivity.h"
+#include <string>
+
 #include "MappedInputManager.h"
-#include "fontIds.h"
+#include "components/UIScale.h"
+#include "components/UITheme.h"
 
-namespace {
-// Time threshold for treating a long press as a page-up/page-down
-constexpr int SKIP_PAGE_MS = 700;
-}  // namespace
+namespace fui = freeink::ui;
 
-bool EpubReaderChapterSelectionActivity::hasSyncOption() const { return KOREADER_STORE.hasCredentials(); }
-
-int EpubReaderChapterSelectionActivity::getTotalItems() const {
-  // Add 2 for sync options (top and bottom) if credentials are configured
-  const int syncCount = hasSyncOption() ? 2 : 0;
-  return epub->getTocItemsCount() + syncCount;
-}
-
-bool EpubReaderChapterSelectionActivity::isSyncItem(int index) const {
-  if (!hasSyncOption()) return false;
-  // First item and last item are sync options
-  return index == 0 || index == getTotalItems() - 1;
-}
-
-int EpubReaderChapterSelectionActivity::tocIndexFromItemIndex(int itemIndex) const {
-  // Account for the sync option at the top
-  const int offset = hasSyncOption() ? 1 : 0;
-  return itemIndex - offset;
-}
-
-int EpubReaderChapterSelectionActivity::getPageItems() const {
-  // Layout constants used in renderScreen
-  constexpr int startY = 60;
-  constexpr int lineHeight = 30;
-
-  const int screenHeight = renderer.getScreenHeight();
-  const int endY = screenHeight - lineHeight;
-
-  const int availableHeight = endY - startY;
-  int items = availableHeight / lineHeight;
-
-  // Ensure we always have at least one item per page to avoid division by zero
-  if (items < 1) {
-    items = 1;
-  }
-  return items;
-}
-
-void EpubReaderChapterSelectionActivity::taskTrampoline(void* param) {
-  auto* self = static_cast<EpubReaderChapterSelectionActivity*>(param);
-  self->displayTaskLoop();
-}
+EpubReaderChapterSelectionActivity::EpubReaderChapterSelectionActivity(GfxRenderer& renderer,
+                                                                       MappedInputManager& mappedInput,
+                                                                       const std::shared_ptr<Epub>& epub,
+                                                                       const int currentTocIndex)
+    : UiListActivity("EpubReaderChapterSelection", renderer, mappedInput),
+      epub(epub),
+      currentTocIndex(currentTocIndex) {}
 
 void EpubReaderChapterSelectionActivity::onEnter() {
-  ActivityWithSubactivity::onEnter();
+  UiListActivity::onEnter();
+
+  // The reader underneath pins its page-render glyph arenas while this
+  // overlay is up. clearCache() is heap-adaptive: below the retention floor
+  // it frees them (the next page render's PrewarmScope rebuilds them at
+  // normal page-turn cost), giving this list room to keep every row's
+  // fallback glyphs resident — otherwise each repaint re-reads the visible
+  // rows' glyphs from SD.
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->clearCache();
+  }
 
   if (!epub) {
     return;
   }
 
-  renderingMutex = xSemaphoreCreateMutex();
-
-  // Account for sync option offset when finding current TOC index
-  const int syncOffset = hasSyncOption() ? 1 : 0;
-  selectorIndex = epub->getTocIndexForSpineIndex(currentSpineIndex);
-  if (selectorIndex == -1) {
-    selectorIndex = 0;
-  }
-  selectorIndex += syncOffset;  // Offset for top sync option
-
-  // Trigger first update
-  updateRequired = true;
-  xTaskCreate(&EpubReaderChapterSelectionActivity::taskTrampoline, "EpubReaderChapterSelectionActivityTask",
-              4096,               // Stack size
-              this,               // Parameters
-              1,                  // Priority
-              &displayTaskHandle  // Task handle
-  );
+  // Start with the current chapter at the top of the viewport; the first
+  // screen build pulls the viewport to it (ListNav follow-on-build) and
+  // materializes the row window there (refreshTocWindow in buildScreen).
+  nav.selected = currentTocIndex;
 }
 
-void EpubReaderChapterSelectionActivity::onExit() {
-  ActivityWithSubactivity::onExit();
+// Materialize the ListItem/label window starting at `start` (clamped). TOC
+// entries are SD LUT reads (getTocItem), so this runs only when the viewport
+// leaves the current window. Finishes with a batch prewarm of the window's
+// CJK fallback glyphs -- one bounded SD pass per list page; repaints inside
+// the window stay RAM-only.
+void EpubReaderChapterSelectionActivity::refreshTocWindow(const int start) {
+  const int total = listCount();
+  int clamped = start;
+  if (clamped > total - TOC_WINDOW) clamped = total - TOC_WINDOW;
+  if (clamped < 0) clamped = 0;
+  if (clamped == windowStart) return;
 
-  // Wait until not rendering to delete task to avoid killing mid-instruction to EPD
-  xSemaphoreTake(renderingMutex, portMAX_DELAY);
-  if (displayTaskHandle) {
-    vTaskDelete(displayTaskHandle);
-    displayTaskHandle = nullptr;
+  windowCount = total - clamped < TOC_WINDOW ? total - clamped : TOC_WINDOW;
+  for (int i = 0; i < windowCount; i++) {
+    const auto tocItem = epub->getTocItem(clamped + i);
+    std::string indent(tocItem.level > 0 ? (tocItem.level - 1) * 2 : 0, ' ');
+    windowLabels[i] = indent + tocItem.title;
+    fui::ListItem item;
+    item.label = windowLabels[i].c_str();
+    item.actionValue = static_cast<int16_t>(clamped + i);
+    windowItems[i] = item;
   }
-  vSemaphoreDelete(renderingMutex);
-  renderingMutex = nullptr;
-}
+  windowStart = clamped;
 
-void EpubReaderChapterSelectionActivity::launchSyncActivity() {
-  xSemaphoreTake(renderingMutex, portMAX_DELAY);
-  exitActivity();
-  enterNewActivity(new KOReaderSyncActivity(
-      renderer, mappedInput, epub, epubPath, currentSpineIndex, currentPage, totalPagesInSpine,
-      [this]() {
-        // On cancel
-        exitActivity();
-        updateRequired = true;
+  struct PrewarmCtx {
+    const std::string* labels;
+    int count;
+  } prewarmCtx{windowLabels, windowCount};
+  renderer.prewarmFallbackText(
+      uiScaleSpec().bodyFontId,
+      [](const void* ctx, uint32_t i) -> const char* {
+        const auto* c = static_cast<const PrewarmCtx*>(ctx);
+        return i < static_cast<uint32_t>(c->count) ? c->labels[i].c_str() : nullptr;
       },
-      [this](int newSpineIndex, int newPage) {
-        // On sync complete
-        exitActivity();
-        onSyncPosition(newSpineIndex, newPage);
-      }));
-  xSemaphoreGive(renderingMutex);
+      &prewarmCtx, static_cast<uint32_t>(windowCount));
 }
 
-void EpubReaderChapterSelectionActivity::loop() {
-  if (subActivity) {
-    subActivity->loop();
+void EpubReaderChapterSelectionActivity::activateIndex(const int index) {
+  if (index < 0 || index >= listCount()) {
+    return;
+  }
+  // The activated row leaves this screen (finish); a lingering flash would gray
+  // an unrelated element on the next render.
+  app.clearTapFlash();
+  nav.selected = index;
+  const auto tocItem = epub->getTocItem(index);
+  if (tocItem.spineIndex == -1) {
+    ActivityResult result;
+    result.isCancelled = true;
+    setResult(std::move(result));
+    finish();
+  } else {
+    setResult(ChapterResult{tocItem.spineIndex, tocItem.anchor});
+    finish();
+  }
+}
+
+bool EpubReaderChapterSelectionActivity::handleButtons() {
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    ActivityResult result;
+    result.isCancelled = true;
+    setResult(std::move(result));
+    finish();
+    return true;
+  }
+
+  if (!epub) {
+    return true;
+  }
+
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    activateIndex(nav.selected);
+    return true;
+  }
+
+  return false;
+}
+
+void EpubReaderChapterSelectionActivity::buildScreen(UiScreen& screen) {
+  screen.setContentMarginFromScreen(safeAreaContentMargin(renderer));
+
+  if (!epub) {
+    return;
+  }
+  if (listCount() == 0) {
+    screen.centeredText(tr(STR_NO_CHAPTERS), screen.theme().bodyText);
     return;
   }
 
-  const bool prevReleased = mappedInput.wasReleased(MappedInputManager::Button::Up) ||
-                            mappedInput.wasReleased(MappedInputManager::Button::Left);
-  const bool nextReleased = mappedInput.wasReleased(MappedInputManager::Button::Down) ||
-                            mappedInput.wasReleased(MappedInputManager::Button::Right);
-
-  const bool skipPage = mappedInput.getHeldTime() > SKIP_PAGE_MS;
-  const int pageItems = getPageItems();
-  const int totalItems = getTotalItems();
-
-  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    // Check if sync option is selected (first or last item)
-    if (isSyncItem(selectorIndex)) {
-      launchSyncActivity();
-      return;
-    }
-
-    // Get TOC index (account for top sync offset)
-    const int tocIndex = tocIndexFromItemIndex(selectorIndex);
-    const auto newSpineIndex = epub->getSpineIndexForTocIndex(tocIndex);
-    if (newSpineIndex == -1) {
-      onGoBack();
-    } else {
-      onSelectSpineIndex(newSpineIndex);
-    }
-  } else if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    onGoBack();
-  } else if (prevReleased) {
-    if (skipPage) {
-      selectorIndex = ((selectorIndex / pageItems - 1) * pageItems + totalItems) % totalItems;
-    } else {
-      selectorIndex = (selectorIndex + totalItems - 1) % totalItems;
-    }
-    updateRequired = true;
-  } else if (nextReleased) {
-    if (skipPage) {
-      selectorIndex = ((selectorIndex / pageItems + 1) * pageItems) % totalItems;
-    } else {
-      selectorIndex = (selectorIndex + 1) % totalItems;
-    }
-    updateRequired = true;
-  }
+  fui::ListProps props = makeListProps();
+  props.count = static_cast<uint16_t>(listCount());
+  props.action = ACTION_ROW;
+  syncListViewport(screen, props);
+  // Materialize the row window for the final viewport (syncListViewport just
+  // applied follow/clamping to nav.top) and hand list() the window with its
+  // absolute base index.
+  refreshTocWindow(nav.top);
+  props.items = windowItems;
+  props.itemsWindowFirst = static_cast<uint16_t>(windowStart);
+  screen.list(props);
 }
 
-void EpubReaderChapterSelectionActivity::displayTaskLoop() {
-  while (true) {
-    if (updateRequired && !subActivity) {
-      updateRequired = false;
-      xSemaphoreTake(renderingMutex, portMAX_DELAY);
-      renderScreen();
-      xSemaphoreGive(renderingMutex);
-    }
-    vTaskDelay(10 / portTICK_PERIOD_MS);
-  }
-}
-
-void EpubReaderChapterSelectionActivity::renderScreen() {
-  const bool darkMode = SETTINGS.readerDarkMode;
-  renderer.setTextInverted(false);
-  renderer.clearScreen(darkMode ? 0x00 : 0xFF);
-
-  const auto pageWidth = renderer.getScreenWidth();
-  const int pageItems = getPageItems();
-  const int totalItems = getTotalItems();
-
-  const std::string title =
-      renderer.truncatedText(UI_12_FONT_ID, epub->getTitle().c_str(), pageWidth - 40, EpdFontFamily::BOLD);
-  renderer.drawCenteredText(UI_12_FONT_ID, 15, title.c_str(), !darkMode, EpdFontFamily::BOLD);
-
-  const auto pageStartIndex = selectorIndex / pageItems * pageItems;
-  renderer.fillRect(0, 60 + (selectorIndex % pageItems) * 30 - 2, pageWidth - 1, 30, !darkMode);
-
-  for (int i = 0; i < pageItems; i++) {
-    int itemIndex = pageStartIndex + i;
-    if (itemIndex >= totalItems) break;
-    const int displayY = 60 + i * 30;
-    const bool isSelected = (itemIndex == selectorIndex);
-
-    // In dark mode: unselected = white text (!darkMode flipped), selected = black text (darkMode)
-    // In light mode: unselected = black text (true), selected = white text (false)
-    const bool textColor = isSelected ? darkMode : !darkMode;
-
-    if (isSyncItem(itemIndex)) {
-      renderer.drawText(UI_10_FONT_ID, 20, displayY, ">> Sync Progress", textColor);
-    } else {
-      const int tocIndex = tocIndexFromItemIndex(itemIndex);
-      auto item = epub->getTocItem(tocIndex);
-
-      const int indentSize = 20 + (item.level - 1) * 15;
-      const std::string chapterName =
-          renderer.truncatedText(UI_10_FONT_ID, item.title.c_str(), pageWidth - 40 - indentSize);
-
-      renderer.drawText(UI_10_FONT_ID, indentSize, displayY, chapterName.c_str(), textColor);
-    }
-  }
-
-  const auto labels = mappedInput.mapLabels("« Back", "Select", "Up", "Down");
-  renderer.drawButtonHints(UI_10_FONT_ID, labels.btn1, labels.btn2, labels.btn3, labels.btn4, !darkMode);
-
-  renderer.displayBuffer();
+void EpubReaderChapterSelectionActivity::drawChrome() {
+  GUI.drawHeader(renderer, UITheme::getInstance().getHeaderRect(renderer, true, false), tr(STR_SELECT_CHAPTER));
 }

@@ -1,83 +1,77 @@
 #include "StringUtils.h"
 
-#include <cstring>
+#include <Utf8.h>
+
+#include <algorithm>
 
 namespace StringUtils {
 
-std::string sanitizeFilename(const std::string& name, size_t maxLength) {
+namespace {
+constexpr size_t MAX_PRESERVED_EXTENSION_BYTES = 16;
+
+bool hasConventionalExtension(const std::string& name, const size_t dot) {
+  const size_t extensionBytes = name.size() - dot;
+  if (dot == 0 || extensionBytes < 2 || extensionBytes > MAX_PRESERVED_EXTENSION_BYTES) return false;
+  return std::all_of(name.begin() + dot + 1, name.end(), [](const unsigned char c) { return std::isalnum(c) != 0; });
+}
+
+std::string sanitizeFilenameRange(const std::string& name, const size_t endOffset, const size_t contentMaxBytes,
+                                  const size_t reserveBytes) {
   std::string result;
-  result.reserve(name.size());
+  result.reserve(std::min(name.size(), reserveBytes));
 
-  for (char c : name) {
-    // Replace invalid filename characters with underscore
-    if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+  const auto* text = reinterpret_cast<const unsigned char*>(name.c_str());
+  const auto* rangeEnd = text + std::min(name.size(), endOffset);
+
+  // Skip leading spaces and dots so they don't consume the byte budget
+  while (text < rangeEnd && (*text == ' ' || *text == '.')) {
+    text++;
+  }
+
+  // Process full UTF-8 codepoints to avoid trimming in the middle of a multibyte sequence
+  while (text < rangeEnd) {
+    const auto* cpStart = text;
+    uint32_t cp = utf8NextCodepoint(&text);
+    if (cp == 0) break;  // the decoder does not advance past NUL
+
+    if (cp == '/' || cp == '\\' || cp == ':' || cp == '*' || cp == '?' || cp == '"' || cp == '<' || cp == '>' ||
+        cp == '|') {
+      // Replace illegal and control characters with '_'
+      if (result.length() + 1 > contentMaxBytes) break;
       result += '_';
-    } else if (c >= 32 && c < 127) {
-      // Keep printable ASCII characters
-      result += c;
+    } else if (cp >= 128 || (cp >= 32 && cp < 127)) {
+      const size_t cpBytes = text - cpStart;
+      if (result.length() + cpBytes > contentMaxBytes) break;
+      result.append(reinterpret_cast<const char*>(cpStart), cpBytes);
     }
-    // Skip non-printable characters
   }
 
-  // Trim leading/trailing spaces and dots
-  size_t start = result.find_first_not_of(" .");
-  if (start == std::string::npos) {
-    return "book";  // Fallback if name is all invalid characters
-  }
+  // Trim trailing spaces and dots
   size_t end = result.find_last_not_of(" .");
-  result = result.substr(start, end - start + 1);
-
-  // Limit filename length
-  if (result.length() > maxLength) {
-    result.resize(maxLength);
+  if (end != std::string::npos) {
+    result.resize(end + 1);
+  } else {
+    result.clear();
   }
 
   return result.empty() ? "book" : result;
 }
+}  // namespace
 
-bool checkFileExtension(const std::string& fileName, const char* extension) {
-  if (fileName.length() < strlen(extension)) {
-    return false;
-  }
-
-  const std::string fileExt = fileName.substr(fileName.length() - strlen(extension));
-  for (size_t i = 0; i < fileExt.length(); i++) {
-    if (tolower(fileExt[i]) != tolower(extension[i])) {
-      return false;
-    }
-  }
-  return true;
+std::string sanitizeFilename(const std::string& name, size_t maxBytes) {
+  return sanitizeFilenameRange(name, name.size(), maxBytes, maxBytes);
 }
 
-bool checkFileExtension(const String& fileName, const char* extension) {
-  if (fileName.length() < strlen(extension)) {
-    return false;
-  }
+std::string sanitizeFilenamePreservingExtension(const std::string& name, const size_t maxBytes) {
+  const size_t dot = name.find_last_of('.');
+  if (dot == std::string::npos || !hasConventionalExtension(name, dot)) return sanitizeFilename(name, maxBytes);
 
-  String localFile(fileName);
-  String localExtension(extension);
-  localFile.toLowerCase();
-  localExtension.toLowerCase();
-  return localFile.endsWith(localExtension);
-}
+  const size_t extensionBytes = name.size() - dot;
+  if (extensionBytes >= maxBytes) return sanitizeFilename(name, maxBytes);
 
-size_t utf8RemoveLastChar(std::string& str) {
-  if (str.empty()) return 0;
-  size_t pos = str.size() - 1;
-  // Walk back to find the start of the last UTF-8 character
-  // UTF-8 continuation bytes start with 10xxxxxx (0x80-0xBF)
-  while (pos > 0 && (static_cast<unsigned char>(str[pos]) & 0xC0) == 0x80) {
-    --pos;
-  }
-  str.resize(pos);
-  return pos;
-}
-
-// Truncate string by removing N UTF-8 characters from the end
-void utf8TruncateChars(std::string& str, const size_t numChars) {
-  for (size_t i = 0; i < numChars && !str.empty(); ++i) {
-    utf8RemoveLastChar(str);
-  }
+  std::string stem = sanitizeFilenameRange(name, dot, maxBytes - extensionBytes, maxBytes);
+  stem.append(name, dot, extensionBytes);
+  return stem;
 }
 
 }  // namespace StringUtils

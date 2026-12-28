@@ -1,163 +1,124 @@
 #include "XtcReaderChapterSelectionActivity.h"
 
 #include <GfxRenderer.h>
+#include <I18n.h>
 
-#include "CrossPointSettings.h"
+#include <algorithm>
+#include <vector>
+
 #include "MappedInputManager.h"
+#include "components/UITheme.h"
 #include "fontIds.h"
 
-namespace {
-constexpr int SKIP_PAGE_MS = 700;
-}  // namespace
+namespace fui = freeink::ui;
 
-int XtcReaderChapterSelectionActivity::getPageItems() const {
-  constexpr int startY = 60;
-  constexpr int lineHeight = 30;
+XtcReaderChapterSelectionActivity::XtcReaderChapterSelectionActivity(GfxRenderer& renderer,
+                                                                     MappedInputManager& mappedInput,
+                                                                     const std::shared_ptr<Xtc>& xtc,
+                                                                     const uint32_t currentPage)
+    : UiListActivity("XtcReaderChapterSelection", renderer, mappedInput), xtc(xtc), currentPage(currentPage) {}
 
-  const int screenHeight = renderer.getScreenHeight();
-  const int endY = screenHeight - lineHeight;
-
-  const int availableHeight = endY - startY;
-  int items = availableHeight / lineHeight;
-  if (items < 1) {
-    items = 1;
-  }
-  return items;
-}
-
-int XtcReaderChapterSelectionActivity::findChapterIndexForPage(uint32_t page) const {
+int XtcReaderChapterSelectionActivity::findChapterIndexForPage(const uint32_t page) const {
   if (!xtc) {
     return 0;
   }
 
   const auto& chapters = xtc->getChapters();
-  for (size_t i = 0; i < chapters.size(); i++) {
-    if (page >= chapters[i].startPage && page <= chapters[i].endPage) {
-      return static_cast<int>(i);
-    }
-  }
-  return 0;
-}
-
-void XtcReaderChapterSelectionActivity::taskTrampoline(void* param) {
-  auto* self = static_cast<XtcReaderChapterSelectionActivity*>(param);
-  self->displayTaskLoop();
+  const auto chapter = std::find_if(chapters.begin(), chapters.end(), [page](const auto& candidate) {
+    return page >= candidate.startPage && page <= candidate.endPage;
+  });
+  return chapter != chapters.end() ? static_cast<int>(chapter - chapters.begin()) : 0;
 }
 
 void XtcReaderChapterSelectionActivity::onEnter() {
-  Activity::onEnter();
+  UiListActivity::onEnter();
 
   if (!xtc) {
     return;
   }
 
-  renderingMutex = xSemaphoreCreateMutex();
-  selectorIndex = findChapterIndexForPage(currentPage);
+  buildRowItems();
 
-  updateRequired = true;
-  xTaskCreate(&XtcReaderChapterSelectionActivity::taskTrampoline, "XtcReaderChapterSelectionActivityTask",
-              4096,               // Stack size
-              this,               // Parameters
-              1,                  // Priority
-              &displayTaskHandle  // Task handle
-  );
+  // Open on the current chapter, which may sit past the first page; the first
+  // screen build pulls the viewport to it (ListNav follow-on-build).
+  nav.selected = findChapterIndexForPage(currentPage);
 }
 
-void XtcReaderChapterSelectionActivity::onExit() {
-  Activity::onExit();
-
-  xSemaphoreTake(renderingMutex, portMAX_DELAY);
-  if (displayTaskHandle) {
-    vTaskDelete(displayTaskHandle);
-    displayTaskHandle = nullptr;
+// Derives rowItems from the xtc's chapters. Called once from onEnter() since
+// chapters are static for this screen's lifetime.
+void XtcReaderChapterSelectionActivity::buildRowItems() {
+  const auto& chapters = xtc->getChapters();
+  rowItems.clear();
+  rowItems.reserve(chapters.size());
+  for (const auto& chapter : chapters) {
+    fui::ListItem item;
+    item.label = chapter.name.empty() ? tr(STR_UNNAMED) : chapter.name.c_str();
+    item.actionValue = static_cast<int16_t>(rowItems.size());
+    rowItems.push_back(item);
   }
-  vSemaphoreDelete(renderingMutex);
-  renderingMutex = nullptr;
 }
 
-void XtcReaderChapterSelectionActivity::loop() {
-  const bool prevReleased = mappedInput.wasReleased(MappedInputManager::Button::Up) ||
-                            mappedInput.wasReleased(MappedInputManager::Button::Left);
-  const bool nextReleased = mappedInput.wasReleased(MappedInputManager::Button::Down) ||
-                            mappedInput.wasReleased(MappedInputManager::Button::Right);
+void XtcReaderChapterSelectionActivity::activateIndex(const int index) {
+  // The activated row leaves this screen (finish); a lingering flash would
+  // gray an unrelated element on the next render.
+  app.clearTapFlash();
+  const auto& chapters = xtc->getChapters();
+  if (!chapters.empty() && index >= 0 && index < static_cast<int>(chapters.size())) {
+    nav.selected = index;
+    setResult(PageResult{chapters[index].startPage});
+    finish();
+  }
+}
 
-  const bool skipPage = mappedInput.getHeldTime() > SKIP_PAGE_MS;
-  const int pageItems = getPageItems();
+bool XtcReaderChapterSelectionActivity::handleButtons() {
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    ActivityResult result;
+    result.isCancelled = true;
+    setResult(std::move(result));
+    finish();
+    return true;
+  }
+
+  if (!xtc) {
+    return true;  // no book: nothing else to route this pass
+  }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    const auto& chapters = xtc->getChapters();
-    if (!chapters.empty() && selectorIndex >= 0 && selectorIndex < static_cast<int>(chapters.size())) {
-      onSelectPage(chapters[selectorIndex].startPage);
-    }
-  } else if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    onGoBack();
-  } else if (prevReleased) {
-    const int total = static_cast<int>(xtc->getChapters().size());
-    if (total == 0) {
-      return;
-    }
-    if (skipPage) {
-      selectorIndex = ((selectorIndex / pageItems - 1) * pageItems + total) % total;
-    } else {
-      selectorIndex = (selectorIndex + total - 1) % total;
-    }
-    updateRequired = true;
-  } else if (nextReleased) {
-    const int total = static_cast<int>(xtc->getChapters().size());
-    if (total == 0) {
-      return;
-    }
-    if (skipPage) {
-      selectorIndex = ((selectorIndex / pageItems + 1) * pageItems) % total;
-    } else {
-      selectorIndex = (selectorIndex + 1) % total;
-    }
-    updateRequired = true;
+    activateIndex(nav.selected);
+    return true;
   }
+
+  return false;
 }
 
-void XtcReaderChapterSelectionActivity::displayTaskLoop() {
-  while (true) {
-    if (updateRequired) {
-      updateRequired = false;
-      xSemaphoreTake(renderingMutex, portMAX_DELAY);
-      renderScreen();
-      xSemaphoreGive(renderingMutex);
-    }
-    vTaskDelay(10 / portTICK_PERIOD_MS);
+void XtcReaderChapterSelectionActivity::buildScreen(UiScreen& screen) {
+  screen.setContentMarginFromScreen(safeAreaContentMargin(renderer));
+
+  if (!xtc) {
+    return;
   }
-}
-
-void XtcReaderChapterSelectionActivity::renderScreen() {
-  const bool darkMode = SETTINGS.readerDarkMode;
-  renderer.setTextInverted(false);
-  renderer.clearScreen(darkMode ? 0x00 : 0xFF);
-
-  const auto pageWidth = renderer.getScreenWidth();
-  const int pageItems = getPageItems();
-  renderer.drawCenteredText(UI_12_FONT_ID, 15, "Select Chapter", !darkMode, EpdFontFamily::BOLD);
-
-  const auto& chapters = xtc->getChapters();
-  if (chapters.empty()) {
-    renderer.drawCenteredText(UI_10_FONT_ID, 120, "No chapters", !darkMode);
-    renderer.displayBuffer();
+  if (rowItems.empty()) {
+    screen.centeredText(tr(STR_NO_CHAPTERS), screen.theme().bodyText);
     return;
   }
 
-  const auto pageStartIndex = selectorIndex / pageItems * pageItems;
-  renderer.fillRect(0, 60 + (selectorIndex % pageItems) * 30 - 2, pageWidth - 1, 30, !darkMode);
-  for (int i = pageStartIndex; i < static_cast<int>(chapters.size()) && i < pageStartIndex + pageItems; i++) {
-    const auto& chapter = chapters[i];
-    const char* title = chapter.name.empty() ? "Unnamed" : chapter.name.c_str();
-    const bool isSelected = (i == selectorIndex);
-    // In dark mode: unselected = white text, selected = black text
-    // In light mode: unselected = black text, selected = white text
-    const bool textColor = isSelected ? darkMode : !darkMode;
-    renderer.drawText(UI_10_FONT_ID, 20, 60 + (i % pageItems) * 30, title, textColor);
-  }
+  // rowItems is built once in onEnter() (see buildRowItems()) and reused
+  // here on every repaint.
+  fui::ListProps props = makeListProps();
+  props.items = rowItems.data();
+  props.count = static_cast<uint16_t>(rowItems.size());
+  props.action = ACTION_ROW;
+  syncListViewport(screen, props);
+  screen.list(props);
+}
 
-  const auto labels = mappedInput.mapLabels("« Back", "Select", "Up", "Down");
-  renderer.drawButtonHints(UI_10_FONT_ID, labels.btn1, labels.btn2, labels.btn3, labels.btn4, !darkMode);
+void XtcReaderChapterSelectionActivity::drawChrome() {
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
 
-  renderer.displayBuffer();
+  // Centered title in the header band the content margin reserves.
+  const int titleWidth = renderer.getTextWidth(UI_12_FONT_ID, tr(STR_SELECT_CHAPTER), EpdFontFamily::BOLD);
+  const int titleX = safe.x + (safe.width - titleWidth) / 2;
+  const int titleY = safe.y + metrics.topPadding + (metrics.headerHeight - renderer.getLineHeight(UI_12_FONT_ID)) / 2;
+  renderer.drawText(UI_12_FONT_ID, titleX, titleY, tr(STR_SELECT_CHAPTER), true, EpdFontFamily::BOLD);
 }

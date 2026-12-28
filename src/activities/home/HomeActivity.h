@@ -1,64 +1,110 @@
 #pragma once
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
-#include <freertos/task.h>
-
 #include <functional>
+#include <vector>
 
-#include "../Activity.h"
+#include "./FileBrowserActivity.h"
+#include "RecentBooksStore.h"
+#include "activities/Activity.h"
+#include "components/CoverGridHomeUi.h"
+#include "util/ButtonNavigator.h"
+
+struct Rect;
 
 class HomeActivity final : public Activity {
-  TaskHandle_t displayTaskHandle = nullptr;
-  SemaphoreHandle_t renderingMutex = nullptr;
+  std::unique_ptr<CoverGridHomeUi> coverGridUi;
+  ButtonNavigator buttonNavigator;
   int selectorIndex = 0;
-  bool updateRequired = false;
+  bool recentsLoading = false;
+  bool recentsLoaded = false;
+  bool firstRenderDone = false;
+  bool hasOpdsServers = false;
+  bool hasPlugins = false;
+  // The home "library" slot (index 2) shows Plugins while the plugin system is
+  // enabled, otherwise OPDS when a server is configured. NONE hides the slot.
+  // NetworkModeSelectionActivity lists OPDS in exactly the other cases.
+  HomeMenuItem slotItem() const {
+    if (hasPlugins) return HomeMenuItem::PLUGINS;
+    return hasOpdsServers ? HomeMenuItem::OPDS_BROWSER : HomeMenuItem::NONE;
+  }
   bool hasContinueReading = false;
-  bool hasOpdsUrl = false;
-  bool hasCoverImage = false;
+  int continueReadingProgress = -1;
   bool coverRendered = false;      // Track if cover has been rendered once
   bool coverBufferStored = false;  // Track if cover buffer is stored
   uint8_t* coverBuffer = nullptr;  // HomeActivity's own buffer for cover image
-  bool cleanRefreshNext = false;
-  std::string lastBookTitle;
-  std::string lastBookAuthor;
-  std::string coverBmpPath;
-  std::string continueReadingLabel;
-  const std::function<void()> onContinueReading;
-  const std::function<void()> onMyLibraryOpen;
-  const std::function<void()> onSettingsOpen;
-  const std::function<void()> onFileTransferOpen;
-  const std::function<void()> onOpdsBrowserOpen;
+  size_t coverBufferSize = 0;      // Bytes allocated to coverBuffer
+  // Output polarity the snapshot was taken in (night mode stores images pre-inverted).
+  bool coverBufferInverted = false;
+  // Logical rect last passed to drawRecentBookCover. The cover snapshot only
+  // needs to cover this region, not the entire framebuffer, so we cache the
+  // tile instead of all 48 KB. Set in render() before the call.
+  int coverRectX = 0;
+  int coverRectY = 0;
+  int coverRectW = 0;
+  int coverRectH = 0;
+  std::vector<RecentBook> recentBooks;
+  const HomeMenuItem initialMenuItem;
+  const bool cleanInitialRefresh;
 
-  static void taskTrampoline(void* param);
-  [[noreturn]] void displayTaskLoop();
-  void render();
+  // The Inkpot home reaches files through the Bookshelf, so it has no browser row.
+  static bool showsFileBrowser();
+
+  // Convert HomeMenuItem to menu index (used in onEnter)
+  static int menuItemToIndex(HomeMenuItem item, HomeMenuItem slot) {
+    int i = 0;
+    if (showsFileBrowser()) {
+      if (item == HomeMenuItem::FILE_BROWSER) return i;
+      ++i;
+    }
+    if (item == HomeMenuItem::LIBRARY) return i;
+    ++i;
+    if (slot != HomeMenuItem::NONE && item == slot) return i;
+    if (item == HomeMenuItem::PLUGINS) return 0;
+    if (slot != HomeMenuItem::NONE) ++i;
+    // File Transfer also opens the OPDS browser, so it returns there without its slot.
+    if (item == HomeMenuItem::FILE_TRANSFER || item == HomeMenuItem::OPDS_BROWSER) return i;
+    ++i;
+    if (item == HomeMenuItem::SETTINGS_MENU) return i;
+    return 0;
+  }
+
+  // Convert menu index to HomeMenuItem (used in loop)
+  static HomeMenuItem indexToMenuItem(int idx, HomeMenuItem slot) {
+    int i = 0;
+    if (showsFileBrowser() && idx == i++) return HomeMenuItem::FILE_BROWSER;
+    if (idx == i++) return HomeMenuItem::LIBRARY;
+    if (slot != HomeMenuItem::NONE && idx == i++) return slot;
+    if (idx == i++) return HomeMenuItem::FILE_TRANSFER;
+    if (idx == i) return HomeMenuItem::SETTINGS_MENU;
+    return HomeMenuItem::NONE;
+  }
+  void onRecentBookSelected(const std::string& path);
+  void onFileBrowserOpen();
+  void onLibraryOpen();
+  void onSettingsOpen();
+  void onFileTransferOpen();
+  void onOpdsBrowserOpen();
+  void onPluginsOpen();
+
   int getMenuItemCount() const;
   bool storeCoverBuffer();    // Store frame buffer for cover image
   bool restoreCoverBuffer();  // Restore frame buffer from stored cover
   void freeCoverBuffer();     // Free the stored cover buffer
+  void loadRecentBooks(int maxBooks);
+  // Returns whether a cover-grid book's cover changed (made, or found missing).
+  bool loadRecentCovers(int coverHeight);
+  void fillCoverGridFromLibrary();
+  void resolveGridCoverPaths();
+  void loadGridCover(RecentBook& book, int height, bool& showingLoading, Rect& popupRect);
 
  public:
   explicit HomeActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                        const std::function<void()>& onContinueReading, const std::function<void()>& onMyLibraryOpen,
-                        const std::function<void()>& onSettingsOpen, const std::function<void()>& onFileTransferOpen,
-                        const std::function<void()>& onOpdsBrowserOpen)
+                        HomeMenuItem initialMenuItemValue = HomeMenuItem::NONE, bool cleanInitialRefresh = false)
       : Activity("Home", renderer, mappedInput),
-        onContinueReading(onContinueReading),
-        onMyLibraryOpen(onMyLibraryOpen),
-        onSettingsOpen(onSettingsOpen),
-        onFileTransferOpen(onFileTransferOpen),
-        onOpdsBrowserOpen(onOpdsBrowserOpen) {}
+        initialMenuItem(initialMenuItemValue),
+        cleanInitialRefresh(cleanInitialRefresh) {}
   void onEnter() override;
   void onExit() override;
   void loop() override;
-    void requestScreenRefresh() override {
-      // Force a re-render and drop any cached cover buffer that may not match the new theme.
-      coverRendered = false;
-      freeCoverBuffer();
-      updateRequired = true;
-    }
-    void requestCleanScreenRefresh() override {
-      requestScreenRefresh();
-      cleanRefreshNext = true;
-    }
+  void render(RenderLock&&) override;
+  bool isHomeActivity() const override { return true; }
 };

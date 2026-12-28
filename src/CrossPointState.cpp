@@ -1,50 +1,65 @@
 #include "CrossPointState.h"
 
-#include <HardwareSerial.h>
-#include <SDCardManager.h>
-#include <Serialization.h>
-
 namespace {
-constexpr uint8_t STATE_FILE_VERSION = 2;
-constexpr char STATE_FILE[] = "/.crosspoint/state.bin";
-}  // namespace
 
-CrossPointState CrossPointState::instance;
-
-bool CrossPointState::saveToFile() const {
-  FsFile outputFile;
-  if (!SdMan.openFileForWrite("CPS", STATE_FILE, outputFile)) {
-    return false;
-  }
-
-  serialization::writePod(outputFile, STATE_FILE_VERSION);
-  serialization::writeString(outputFile, openEpubPath);
-  serialization::writePod(outputFile, lastSleepImage);
-  outputFile.close();
-  return true;
+void getLCG(uint32_t packedState, uint32_t packedCount, uint32_t& seed, uint32_t& state, uint16_t& indexesLeft,
+            uint16_t& indexesTotal) {
+  indexesLeft = packedCount >> 16;
+  indexesTotal = packedCount & 0xffff;
+  seed = packedState >> 16;
+  state = packedState & 0xffff;
 }
 
-bool CrossPointState::loadFromFile() {
-  FsFile inputFile;
-  if (!SdMan.openFileForRead("CPS", STATE_FILE, inputFile)) {
-    return false;
-  }
+void setLCG(uint32_t& packedState, uint32_t& packedCount, uint32_t seedVal, uint32_t stateVal, uint16_t indexesLeftVal,
+            uint16_t indexesTotalVal) {
+  packedCount = (static_cast<uint32_t>(indexesLeftVal) << 16) | indexesTotalVal;
+  packedState = (seedVal << 16) | (stateVal & 0xffff);
+}
 
-  uint8_t version;
-  serialization::readPod(inputFile, version);
-  if (version > STATE_FILE_VERSION) {
-    Serial.printf("[%lu] [CPS] Deserialization failed: Unknown version %u\n", millis(), version);
-    inputFile.close();
-    return false;
-  }
+}  // namespace
 
-  serialization::readString(inputFile, openEpubPath);
-  if (version >= 2) {
-    serialization::readPod(inputFile, lastSleepImage);
-  } else {
-    lastSleepImage = 0;
-  }
+void CrossPointState::getSleepLCG(uint32_t& seed, uint32_t& state, uint16_t& indexesLeft,
+                                  uint16_t& indexesTotal) const {
+  getLCG(sleepLcgState, sleepLcgCount, seed, state, indexesLeft, indexesTotal);
+}
 
-  inputFile.close();
+void CrossPointState::getSleepOverlayLCG(uint32_t& seed, uint32_t& state, uint16_t& indexesLeft,
+                                         uint16_t& indexesTotal) const {
+  getLCG(sleepOverlayLcgState, sleepOverlayLcgCount, seed, state, indexesLeft, indexesTotal);
+}
+
+void CrossPointState::setSleepLCG(uint32_t seed, uint32_t state, uint16_t indexesLeft, uint16_t indexesTotal) {
+  setLCG(sleepLcgState, sleepLcgCount, seed, state, indexesLeft, indexesTotal);
+}
+
+void CrossPointState::setSleepOverlayLCG(uint32_t seed, uint32_t state, uint16_t indexesLeft, uint16_t indexesTotal) {
+  setLCG(sleepOverlayLcgState, sleepOverlayLcgCount, seed, state, indexesLeft, indexesTotal);
+}
+
+void CrossPointState::toJson(JsonDocument& doc) const {
+  doc["openEpubPath"] = openEpubPath;
+  doc["sleepWallpaper"] = sleepWallpaper;
+  doc["sleepLcgCount"] = sleepLcgCount;
+  doc["sleepLcgState"] = sleepLcgState;
+  doc["sleepOverlayLcgCount"] = sleepOverlayLcgCount;
+  doc["sleepOverlayLcgState"] = sleepOverlayLcgState;
+  doc["readerActivityLoadCount"] = readerActivityLoadCount;
+  doc["lastSleepFromReader"] = lastSleepFromReader;
+  doc["showBootScreen"] = showBootScreen;
+}
+
+bool CrossPointState::fromJson(JsonVariantConst doc) {
+  openEpubPath = doc["openEpubPath"] | "";
+  sleepWallpaper = doc["sleepWallpaper"] | "";
+
+  sleepLcgCount = doc["sleepLcgCount"] | static_cast<uint32_t>(0);
+  sleepLcgState = doc["sleepLcgState"] | static_cast<uint32_t>(0);
+
+  sleepOverlayLcgCount = doc["sleepOverlayLcgCount"] | static_cast<uint32_t>(0);
+  sleepOverlayLcgState = doc["sleepOverlayLcgState"] | static_cast<uint32_t>(0);
+
+  readerActivityLoadCount = doc["readerActivityLoadCount"] | static_cast<uint8_t>(0);
+  lastSleepFromReader = doc["lastSleepFromReader"] | false;
+  showBootScreen = doc["showBootScreen"] | true;
   return true;
 }
