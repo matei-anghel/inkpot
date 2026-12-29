@@ -121,6 +121,7 @@ void importSettings() {
   setIfBelow(SETTINGS.refreshFrequency, old.refreshFrequency, S::REFRESH_FREQUENCY_COUNT);
   applyStatusBar(old.statusBar);
 
+  setIfBelow(SETTINGS.fontFamily, old.fontFamily, S::FONT_FAMILY_COUNT);
   if (old.fontSize <= S::LEGACY_FONT_SIZE_MAX) SETTINGS.fontPointSize = 12 + old.fontSize * 2;
   // Tight / Normal / Wide sit one slot higher now that 1.0 exists.
   setIfBelow(SETTINGS.lineSpacing, old.lineSpacing + 1, S::LINE_SPACING_145);

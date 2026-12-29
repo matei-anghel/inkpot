@@ -14,6 +14,10 @@ inline constexpr StrId ORIENTATION_IDS[] = {StrId::STR_PORTRAIT, StrId::STR_LAND
                                             StrId::STR_ORIENTATION_INVERTED, StrId::STR_LANDSCAPE_CCW};
 static_assert(std::size(ORIENTATION_IDS) == CrossPointSettings::ORIENTATION_COUNT);
 
+// Built-in reader fonts.
+inline constexpr StrId BUILTIN_FONT_NAME_IDS[] = {StrId::STR_BOOKERLY, StrId::STR_NOTO_SANS, StrId::STR_OPEN_DYSLEXIC};
+static_assert(std::size(BUILTIN_FONT_NAME_IDS) == CrossPointSettings::FONT_FAMILY_COUNT);
+
 inline constexpr StrId ALIGNMENT_IDS[] = {StrId::STR_JUSTIFY, StrId::STR_ALIGN_LEFT, StrId::STR_CENTER,
                                           StrId::STR_ALIGN_RIGHT, StrId::STR_BOOK_S_STYLE};
 static_assert(std::size(ALIGNMENT_IDS) == CrossPointSettings::PARAGRAPH_ALIGNMENT_COUNT);

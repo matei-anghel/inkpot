@@ -10,6 +10,7 @@ What is different here:
 - **Wallpapers**: put `.bmp` files in `/sleep/` and pick one with Settings > Next Wallpaper.
 - **Steady battery percentage** on readers that only measure voltage.
 - **File transfer page** in black and white, with several uploads or deletions at once and system files kept out of reach.
+- **Bookerly (default) and OpenDyslexic built in** next to Noto Sans; upstream moved them out. To make room, menus come in English, Romanian, German, French, Spanish and Italian only.
 - **Hyphenation on by default**, for more even justified text.
 - **No dark mode** and no orientation shortcut on the power button.
 - **Check for updates** looks at this repository's releases, not upstream's.

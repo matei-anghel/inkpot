@@ -11,16 +11,21 @@
 
 #include "fontIds.h"
 
-// The built-in Noto Sans family is compiled in at exactly these
-// point sizes (see the global font objects in main.cpp).
+// The size steps every built-in family offers (see the global font objects in
+// main.cpp).
 inline constexpr uint8_t BUILTIN_READER_POINT_SIZES[] = {12, 14, 16, 18};
+
+// Indexed by CrossPointSettings::FONT_FAMILY. OpenDyslexic draws much larger
+// than the others at the same size, so each step uses a cut 4 pt smaller.
+inline constexpr int BUILTIN_READER_FONT_IDS[][std::size(BUILTIN_READER_POINT_SIZES)] = {
+    {BOOKERLY_12_FONT_ID, BOOKERLY_14_FONT_ID, BOOKERLY_16_FONT_ID, BOOKERLY_18_FONT_ID},
+    {NOTOSANS_12_FONT_ID, NOTOSANS_14_FONT_ID, NOTOSANS_16_FONT_ID, NOTOSANS_18_FONT_ID},
+    {OPENDYSLEXIC_8_FONT_ID, OPENDYSLEXIC_10_FONT_ID, OPENDYSLEXIC_12_FONT_ID, OPENDYSLEXIC_14_FONT_ID},
+};
 
 // Selects a built-in size without loading it; returns 0 for other font families.
 inline int builtinReaderFontVariant(const int fontId, const float scale) {
-  static constexpr int FAMILIES[][std::size(BUILTIN_READER_POINT_SIZES)] = {
-      {NOTOSANS_12_FONT_ID, NOTOSANS_14_FONT_ID, NOTOSANS_16_FONT_ID, NOTOSANS_18_FONT_ID},
-  };
-  for (const int* family : FAMILIES) {
+  for (const int* family : BUILTIN_READER_FONT_IDS) {
     const int* end = family + std::size(BUILTIN_READER_POINT_SIZES);
     const int* base = std::find(family, end, fontId);
     if (base == end) continue;
